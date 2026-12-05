@@ -1,53 +1,56 @@
-# name: Deploy GitHub Pages
+name: Deploy GitHub Pages
 
-# on:
-#   push:
-#     branches:
-#       - main
-#   workflow_dispatch:
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
 
-# permissions:
-#   contents: write
-#   pages: write
-#   id-token: write
+permissions:
+  contents: read
+  pages: write
+  id-token: write
 
-# jobs:
-#   build:
-#     runs-on: ubuntu-latest
-#     steps:
-#       - uses: actions/checkout@v4
-      
-#       - name: Setup Python
-#         uses: actions/setup-python@v5
-#         with:
-#           python-version: 3.x
-          
-#       - name: Cache dependencies
-#         uses: actions/cache@v4
-#         with:
-#           key: ${{ runner.os }}-mkdocs-material-${{ hashFiles('docs/requirements.txt') }}
-#           path: .cache
-#           restore-keys: |
-#             ${{ runner.os }}-mkdocs-material-
-            
-#       - name: Install dependencies
-#         run: pip install -r docs/requirements.txt
-        
-#       - name: Build site
-#         run: mkdocs build
-        
-#       - name: Upload artifact
-#         uses: actions/upload-pages-artifact@v3
-#         with:
-#           path: site
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
-#   deploy:
-#     environment:
-#       name: github-pages
-#       url: ${{ steps.deployment.outputs.page_url }}
-#     runs-on: ubuntu-latest
-#     needs: build
-#     steps:
-#       - name: Deploy to GitHub Pages
-#         id: deployment
-#         uses: actions/deploy-pages@v4
+jobs:
+  build:
+    if: github.repository == 'ArthurSteijn/rust-sql-extractor'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+          cache: 'pip'
+          cache-dependency-path: docs/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r docs/requirements.txt
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Build site
+        run: mkdocs build
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    if: github.repository == 'ArthurSteijn/rust-sql-extractor'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
