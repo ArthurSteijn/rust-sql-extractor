@@ -135,6 +135,13 @@ When **Enable Row Hashing** is turned on for a Full Extract table:
 - Without PK, the merge operation cannot determine row identity
 - UI will disable the hashing toggle if no primary key exists
 
+#### How `_hash` is Computed
+- **Algorithm:** Deterministic SHA-256 encoded as 64 lowercase hexadecimal characters in the `_hash` column.
+- **Column ordering:** Columns are sorted lexicographically by name so query column order changes do not invalidate hashes.
+- **Excluded columns:** Internal/metadata columns starting with `__` (e.g., CDC `__$*`), `_hash`, and `SYS_CHANGE_OPERATION` are skipped.
+- **Collision-resistant encoding:** Each cell is hashed as `<column_name>=<type_tag><value>\x1f` (unit separator `0x1F`) using explicit runtime type tags: `N` (Null), `B` (Bool, 1 byte), `I` (Int64, little-endian bytes), `F` (Float64, little-endian bytes), `D` (Decimal string), `S` (UTF-8 string), and `X` (raw bytes). This guarantees `Int64(1)`, `Str("1")`, `Null`, `""`, and shifted column boundaries never collide.
+- **ADBC note:** When row hashing is enabled on a table, extraction uses the typed-row hashing path rather than ADBC's zero-JSON Arrow `RecordBatch` fast path.
+
 ---
 
 ## State Reset Behavior
@@ -212,5 +219,4 @@ Is CDC enabled on this table?
 ## For More Details
 
 - [EXTRACTION_STRATEGIES.md](EXTRACTION_STRATEGIES.md) — In-depth comparison with code examples
-- [EXTRACTION_LOGIC_FIXES.md](EXTRACTION_LOGIC_FIXES.md) — Technical details of recent fixes
 - [CATALOG.md](CATALOG.md) — How to configure extraction per table

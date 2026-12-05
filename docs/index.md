@@ -87,7 +87,7 @@ sql-extractor schedule --api --port 8080
 
 ## Library Usage
 
-See [`docs/EXAMPLES.md`](docs/EXAMPLES.md) for code examples.
+See [`EXAMPLES.md`](EXAMPLES.md) for code examples.
 
 ## Development
 

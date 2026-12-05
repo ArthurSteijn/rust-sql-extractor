@@ -8,8 +8,8 @@ This document describes all integration tests in the **rust-sql-extractor** proj
 
 | File | Feature Flag | Test Count | Description |
 |------|--------------|------------|-------------|
-| [`integration_metadata.rs`](./tests/integration_metadata.rs) | `mssql`, `delta` | 10 | Metadata extraction, schema discovery, and data extraction |
-| [`integration_mssql.rs`](./tests/integration_mssql.rs) | `mssql`, `delta` | 4 | Core MSSQL connectivity and data export |
+| [`integration_metadata.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_metadata.rs) | `mssql`, `delta` | 10 | Metadata extraction, schema discovery, and data extraction |
+| [`integration_mssql.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_mssql.rs) | `mssql`, `delta` | 4 | Core MSSQL connectivity and data export |
 
 ---
 
