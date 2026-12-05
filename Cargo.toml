@@ -1,0 +1,105 @@
+[package]
+name = "rust_sql_extractor"
+version = "0.1.0"
+edition = "2024"
+description = "High-performance Rust library, CLI, and Web UI for extracting SQL Server data to Delta Lake, Parquet, CSV, and JSON."
+license = "MIT"
+repository = "https://github.com/ArthurSteijn/rust-sql-extractor"
+homepage = "https://github.com/ArthurSteijn/rust-sql-extractor"
+readme = "README.md"
+keywords = ["sql-server", "mssql", "delta-lake", "parquet", "etl"]
+categories = ["database", "command-line-utilities"]
+
+[dependencies]
+async-trait = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "process", "time", "signal"] }
+dotenvy = "0.15"
+tokio-util = { version = "0.7", features = ["compat"] }
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.23"
+csv = "1.3"
+rust_decimal = "1.32"
+deltalake = { version = "1.1", optional = true, features = ["datafusion", "azure"] }
+url = { version = "2", optional = true }
+adbc_core = { version = "=0.25.0", optional = true }
+adbc_driver_manager = { version = "=0.25.0", optional = true }
+arrow-array = { version = "59", optional = true }
+arrow-schema = { version = "59", optional = true }
+arrow-json = { version = "59", optional = true }
+sha2 = "0.11"
+hex = "0.4.3"
+
+[features]
+# Enable MSSQL support (optional). This pulls in the `tiberius` crate.
+mssql = ["tiberius"]
+# Enable ADBC support (optional). Loads Arrow Database Connectivity drivers dynamically.
+adbc = ["dep:adbc_core", "dep:adbc_driver_manager", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-json"]
+# Enable Delta Lake support (optional). Writes Parquet files compatible with Delta Lake.
+delta = ["dep:deltalake", "dep:url", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-json"]
+# Enable web UI (optional). Embeds React frontend and serves via axum (includes ADBC runtime switching).
+ui = ["delta", "adbc", "dep:axum", "dep:tower-http", "dep:rust-embed", "dep:mime_guess", "dep:open", "dep:tokio-cron-scheduler", "dep:cron-parser", "dep:jiff", "dep:uuid"]
+
+[dependencies.axum]
+version = "0.8"
+optional = true
+
+[dependencies.tower-http]
+version = "0.6"
+optional = true
+features = ["cors"]
+
+[dependencies.rust-embed]
+version = "8"
+optional = true
+
+[dependencies.mime_guess]
+version = "2"
+optional = true
+
+[dependencies.open]
+version = "5"
+optional = true
+
+[dependencies.tokio-cron-scheduler]
+version = "0.15"
+optional = true
+features = ["signal"]
+
+[dependencies.cron-parser]
+version = "0.13"
+optional = true
+
+[dependencies.jiff]
+version = "1"
+optional = true
+default-features = false
+features = ["std"]
+
+[dependencies.uuid]
+version = "1"
+optional = true
+
+[dependencies.tiberius]
+version = "0.13"
+optional = true
+features = ["chrono", "rust_decimal"]
+
+[dependencies.clap]
+version = "4"
+features = ["derive", "env"]
+
+[dependencies.comfy-table]
+version = "8"
+
+[[bin]]
+name = "sql-extractor"
+path = "src/bin/sql-extractor/main.rs"
+
+[lints.clippy]
+double_must_use = "allow"

@@ -1,0 +1,33 @@
+# Ignore build output and editor/temp files
+target/
+
+# Ignore typical editor directories
+.vscode/
+.idea/
+
+# Ignore Cargo.lock for libraries (keep it for binaries if you prefer)
+# Cargo.lock
+
+# Local environment files
+.env
+temp.md
+
+# Test outputs
+test_outputs/
+.test_*
+output/
+/catalog/
+
+# Node / UI dependencies
+node_modules/
+ui-react/node_modules/
+ui-react/dist/
+ui-react/.vite/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+graphify-out/
+
+.worktrees/
+.superpowers/

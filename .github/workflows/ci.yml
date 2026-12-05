@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Check feature matrix
+        run: |
+          cargo check --no-default-features --target-dir /tmp/matrix-target
+          cargo check --features mssql --target-dir /tmp/matrix-target
+          cargo check --features delta --target-dir /tmp/matrix-target
+          cargo check --features adbc --target-dir /tmp/matrix-target
+          cargo check --features adbc,delta --target-dir /tmp/matrix-target
+          rm -rf /tmp/matrix-target
+
+      - name: Build
+        run: cargo build --workspace --all-features
+
+      - name: Run unit tests
+        run: cargo test --lib --bins --all-features
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui-react
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: ui-react/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit npm packages
+        run: npm audit --audit-level=high
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Verify embedded ui/dist matches ui-react
+        run: git diff --ignore-cr-at-eol --exit-code ../ui/dist
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+      - name: Check Rust advisories
+        run: cargo deny check advisories
+
+  integration-mssql:
+    runs-on: ubuntu-latest
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_SA_PASSWORD: "Strong!Password123"
+          MSSQL_PID: "Developer"
+          MSSQL_AGENT_ENABLED: "true"
+        ports:
+          - 1433:1433
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P Strong!Password123 -C -Q 'SELECT 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Seed MSSQL test database
+        run: |
+          CID=$(docker ps -q --filter "ancestor=mcr.microsoft.com/mssql/server:2022-latest")
+          docker cp .github/ci-seed.sql "$CID:/tmp/ci-seed.sql"
+          docker exec "$CID" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P 'Strong!Password123' -C -i /tmp/ci-seed.sql
+
+      - name: Run MSSQL + Delta integration tests
+        env:
+          MSSQL_CONN: "server=127.0.0.1,1433;database=TestDb;user=sa;password=Strong!Password123;TrustServerCertificate=true"
+        run: cargo test --test integration_mssql --test integration_metadata --test integration_extraction --features mssql,delta -- --nocapture

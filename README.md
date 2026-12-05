@@ -1,0 +1,160 @@
+# rust-sql-extractor
+
+A Rust library and CLI tool for extracting structured data from SQL databases (MSSQL) to Delta Lake, Parquet, CSV, and JSON formats.
+
+## Features
+
+- **Metadata Extraction** — Discover schemas, tables, columns, primary/foreign keys, indexes, CDC, and Change Tracking status
+- **Extraction Advisor** — Recommends optimal extraction strategy (CDC, Change Tracking, Watermark, or Full) per table
+- **Data Extraction** — Stream data to Delta Lake, CSV, or JSON Lines with resumable state
+- **Catalog Management** — Persistent metadata and extraction configuration
+- **Scheduled Extractions** — Cron-based recurring extraction jobs with per-schedule table selection
+
+## Installation
+
+### Prerequisites
+- Rust 1.75+ (install via [rustup](https://rustup.rs/))
+- Access to a SQL Server database
+
+### Install CLI from Source
+
+```powershell
+# Clone the repository
+git clone https://github.com/ArthurSteijn/rust-sql-extractor.git
+cd rust-sql-extractor
+
+# Install with all features (includes MSSQL, Delta, Web UI, and ADBC runtime switching)
+cargo install --path . --locked --features mssql,delta,ui,adbc
+```
+
+The binary `sql-extractor` will be installed to `~/.cargo/bin/` (should be in your PATH).
+
+### Build Without Installing
+
+```powershell
+cargo build --release --features mssql,delta,ui,adbc
+# Binary at: ./target/release/sql-extractor.exe
+```
+
+### Choosing a Connector (Tiberius vs. ADBC)
+
+`sql-extractor` supports two database connector backends and lets you switch at runtime (CLI flags, environment variables, or the Web UI **Topology** view):
+
+| Backend | How it works | External driver needed? | When to use |
+|---------|--------------|-------------------------|-------------|
+| **Tiberius** *(default for standard MSSQL)* | Pure-Rust TDS client compiled into the binary | **No** — works out of the box | Standard SQL Server / Azure SQL extractions (`Server=...` or `Driver={ODBC Driver ...}`) |
+| **ADBC** *(included in `ui`, or `--features adbc`)* | Loads an Apache Arrow ADBC driver dynamically at runtime for zero-JSON Arrow streaming | **Yes** — install once on the host machine | High-throughput Arrow→Delta streaming, or non-MSSQL databases (PostgreSQL, Snowflake, DuckDB, Flight SQL) |
+
+#### Installing an ADBC Driver (only needed if using the ADBC backend)
+
+1. Install Columnar's `dbc` CLI (see [columnar-tech/dbc](https://github.com/columnar-tech/dbc)) and install the driver you need:
+   ```powershell
+   dbc install mssql
+   ```
+   *(Or provide a direct `.dll` / `.so` / `.dylib` path via `--adbc-driver` / `ADBC_DRIVER`.)*
+2. Select ADBC at runtime using any of:
+   - **CLI flag:** `--connector adbc --adbc-driver mssql` (or `--connector tiberius` to force Tiberius)
+   - **Environment variables:** `SQL_EXTRACTOR_CONNECTOR=adbc` and `ADBC_DRIVER=mssql`
+   - **Connection URI (`--connector auto`):** `adbc://mssql?uri=sqlserver%3A%2F%2F...`
+   - **Web UI:** **Topology** → **Connector Backend** (`Auto` / `Tiberius` / `ADBC`) + **ADBC Driver**
+
+```powershell
+# Build CLI without Web UI, with ADBC + Delta support:
+cargo build --release --locked --features mssql,adbc,delta
+
+# Run using ADBC URI or explicit driver flag:
+sql-extractor extract --connector adbc --adbc-driver mssql --connection "sqlserver://user:pass@host:1433?database=mydb" --tables "SalesLT.Customer"
+sql-extractor extract --connection "adbc://mssql?uri=sqlserver%3A%2F%2Fuser%3Apass%40host%3A1433%3Fdatabase%3Dmydb" --tables "SalesLT.Customer"
+```
+
+## Configuration
+
+Set your connection string via environment variable:
+
+```powershell
+$env:MSSQL_CONN = "Server=tcp:your-server.database.windows.net,1433;Database=yourdb;User ID=user;Password=pass;TrustServerCertificate=False;Connection Timeout=30;"
+```
+
+Or use a `.env` file (copy from `.env.example`).
+
+## CLI Usage
+
+```powershell
+# Show help
+sql-extractor --help
+
+# Extract metadata to JSON files
+sql-extractor metadata --format json --output ./metadata
+
+# Display metadata as tables
+sql-extractor metadata
+
+# Generate extraction recommendations
+sql-extractor advise
+
+# Extract specific tables to Delta format
+sql-extractor extract --tables "SalesLT.Customer,SalesLT.Product" --format delta
+
+# Extract to CSV
+sql-extractor extract --tables "SalesLT.Customer" --format csv --output ./exports
+
+# Launch the web UI (alias: `ui`)
+sql-extractor start --port 8080
+
+# Run the headless scheduler (no browser UI)
+sql-extractor schedule
+
+# Run the headless scheduler with API access
+sql-extractor schedule --api --port 8080
+```
+
+### Global Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--connection` | `$MSSQL_CONN` | Database connection string |
+| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `adbc`) |
+| `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
+| `--output`, `-o` | `./output` | Output directory for extracted data |
+| `--catalog-dir` | `./catalog` | Directory for persistent catalog state |
+
+## Library Usage
+
+See [`docs/EXAMPLES.md`](docs/EXAMPLES.md) for code examples.
+
+## Development
+
+```powershell
+# Format code
+cargo fmt
+
+# Lint
+cargo clippy --all-targets --all-features -- -D warnings
+
+# Run unit tests
+cargo test
+
+# Run integration tests (requires MSSQL_CONN)
+cargo test --features mssql,delta -- --nocapture
+```
+
+### Demo Database Seeding
+
+To generate ongoing small `INSERT`, `UPDATE`, and `DELETE` changes in the demo `SalesLT` database (both Watermark and CDC tables) for testing incremental extraction:
+
+```powershell
+# Default: run for 30 minutes, applying small batches every 15 seconds
+.\scripts\seed-demo.ps1
+
+# Check target tables without writing
+.\scripts\seed-demo.ps1 -DryRun
+
+# Remove all seeded rows when done
+.\scripts\seed-demo.ps1 -Cleanup
+```
+
+See [`docs/DEMO_SEEDING.md`](docs/DEMO_SEEDING.md) for all options and standalone T-SQL usage.
+
+## License
+
+MIT

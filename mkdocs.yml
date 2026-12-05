@@ -1,0 +1,62 @@
+site_name: Rust SQL Extractor
+site_description: High-performance data extraction agent for Microsoft SQL Server
+site_author: Arthur Steijn
+repo_url: https://github.com/ArthurSteijn/rust-sql-extractor
+repo_name: ArthurSteijn/rust-sql-extractor
+
+theme:
+  name: material
+  palette:
+    # Palette toggle for light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    # Palette toggle for dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - search.share
+    - content.code.copy
+    - content.code.annotate
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - md_in_html
+  - tables
+
+nav:
+  - Home: index.md
+  - Web UI: WEB_UI.md
+  - Extraction Strategies: 
+    - Overview: EXTRACTION_STRATEGIES.md
+    - Methods Details: EXTRACTION_METHODS.md
+  - Catalog: CATALOG.md
+  - Schedules: SCHEDULES.md
+  - Examples: EXAMPLES.md
+  - Advanced:
+    - Future Optimizations: FUTURE_OPTIMIZATIONS.md
+    - Stack Overflow Fix: STACK_OVERFLOW_FIX.md
+    - Tests: TESTS.md
+    - Demo Database Seeding: DEMO_SEEDING.md
