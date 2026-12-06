@@ -731,7 +731,7 @@ mod tests {
                 &serde_json::json!("2025-01-15T10:20:30.123456Z")
             )
             .unwrap(),
-            "'2025-01-15 10:20:30.123'"
+            "CAST('2025-01-15 10:20:30.123456' AS DATETIME2(7))"
         );
         assert_eq!(
             format_watermark_literal(
@@ -740,6 +740,30 @@ mod tests {
             )
             .unwrap(),
             "'2025-01-15 10:20:30.123'"
+        );
+        assert_eq!(
+            format_watermark_literal(
+                &WatermarkType::DateTime,
+                &serde_json::json!("2025-01-15 10:20:30.1234567")
+            )
+            .unwrap(),
+            "CAST('2025-01-15 10:20:30.1234567' AS DATETIME2(7))"
+        );
+        assert_eq!(
+            format_watermark_literal(
+                &WatermarkType::DateTime,
+                &serde_json::json!("2025-01-15 10:20:30.1230000")
+            )
+            .unwrap(),
+            "'2025-01-15 10:20:30.123'"
+        );
+        assert_eq!(
+            format_watermark_literal(
+                &WatermarkType::DateTime,
+                &serde_json::json!("2025-01-15T10:20:30.123456+02:00")
+            )
+            .unwrap(),
+            "CAST('2025-01-15 10:20:30.123456+02:00' AS DATETIMEOFFSET(7))"
         );
         assert!(
             format_watermark_literal(

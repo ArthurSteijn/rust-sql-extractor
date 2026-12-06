@@ -49,6 +49,10 @@ pub struct CatalogEntry {
     /// Auto-detected or user-specified watermark column for incremental extraction
     #[serde(default)]
     pub watermark_column: Option<String>,
+    /// Optional schedule tag (e.g. "hourly", "daily") used by external
+    /// orchestrators such as Airflow to group tables into separate DAGs/runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
 
     // State (managed by system)
     pub last_refreshed: DateTime<Utc>,
@@ -82,6 +86,7 @@ impl CatalogEntry {
             custom_filter: None,
             use_hashing: false,
             watermark_column: None,
+            schedule: None,
             columns: advice.columns,
             last_refreshed: Utc::now(),
             last_extracted: None,
@@ -119,6 +124,7 @@ pub struct CatalogUpdate {
     pub strategy: Option<ExtractionStrategy>,
     pub use_hashing: Option<bool>,
     pub watermark_column: Option<Option<String>>,
+    pub schedule: Option<Option<String>>,
 }
 
 /// Persistent catalog of tables and their extraction configuration
@@ -277,6 +283,9 @@ impl Catalog {
             if let Some(watermark_column) = updates.watermark_column {
                 entry.watermark_column = watermark_column;
             }
+            if let Some(schedule) = updates.schedule {
+                entry.schedule = schedule.filter(|s| !s.trim().is_empty());
+            }
             true
         } else {
             false
@@ -290,6 +299,67 @@ impl Catalog {
             entry.last_extracted = Some(Utc::now());
             entry.extraction_state = Some(state);
         }
+    }
+
+    /// Persist extraction state for a single table using reload-and-merge.
+    ///
+    /// While holding the catalog directory lock, the latest `entries.json` is
+    /// re-read from disk, only the state fields (`last_extracted`,
+    /// `extraction_state`) of the given table are updated, and the file is
+    /// atomically rewritten. This lets several processes (e.g. parallel
+    /// Airflow tasks) share one catalog directory without clobbering each
+    /// other's state or concurrent user edits. The in-memory catalog is
+    /// updated as well.
+    #[cfg(feature = "delta")]
+    pub async fn checkpoint_extraction_state(
+        &mut self,
+        schema: &str,
+        table: &str,
+        state: StrategyState,
+    ) -> Result<()> {
+        let now = Utc::now();
+        if let Some(entry) = self.find_mut(schema, table) {
+            entry.last_extracted = Some(now);
+            entry.extraction_state = Some(state.clone());
+        }
+
+        let dir = self.path.clone();
+        let entries_path = dir.join("entries.json");
+        let fallback = self.entries.clone();
+        with_dir_lock(&dir, || async {
+            let mut on_disk: Vec<CatalogEntry> = if entries_path.exists() {
+                let content = fs::read_to_string(&entries_path)
+                    .await
+                    .context("Failed to read catalog entries")?;
+                serde_json::from_str(&content).context("Failed to parse catalog entries")?
+            } else {
+                fallback
+            };
+            if let Some(entry) = on_disk
+                .iter_mut()
+                .find(|e| e.schema == schema && e.table == table)
+            {
+                entry.last_extracted = Some(now);
+                entry.extraction_state = Some(state);
+            }
+            atomic_write_json(&entries_path, &on_disk)
+                .await
+                .context("Failed to write catalog entries")
+        })
+        .await
+    }
+
+    /// Distinct schedule tags present on enabled entries (sorted).
+    pub fn schedules(&self) -> Vec<String> {
+        let mut tags: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.enabled)
+            .filter_map(|e| e.schedule.clone())
+            .collect();
+        tags.sort();
+        tags.dedup();
+        tags
     }
 
     /// Get catalog path
@@ -363,6 +433,7 @@ mod tests {
             custom_filter: None,
             use_hashing: false,
             watermark_column: None,
+            schedule: None,
             last_refreshed: Utc::now(),
             last_extracted: None,
             #[cfg(feature = "delta")]
@@ -380,5 +451,82 @@ mod tests {
         assert_eq!(enabled[0].table, "t3");
         assert_eq!(enabled[1].table, "t1");
         assert_eq!(enabled[2].table, "t4");
+    }
+
+    fn entry(table: &str, schedule: Option<&str>) -> CatalogEntry {
+        CatalogEntry {
+            schema: "dbo".to_string(),
+            table: table.to_string(),
+            primary_key_columns: vec![],
+            row_count: None,
+            columns: vec![],
+            strategy: ExtractionStrategy::FullExtract,
+            recommendation_summary: String::new(),
+            enabled: true,
+            priority: 0,
+            custom_filter: None,
+            use_hashing: false,
+            watermark_column: None,
+            schedule: schedule.map(str::to_string),
+            last_refreshed: Utc::now(),
+            last_extracted: None,
+            #[cfg(feature = "delta")]
+            extraction_state: None,
+            state_reset_at: None,
+        }
+    }
+
+    #[test]
+    fn test_schedules_distinct_sorted() {
+        let mut catalog = Catalog::new(PathBuf::from("/tmp/test_catalog_sched"));
+        catalog.entries_mut().push(entry("a", Some("hourly")));
+        catalog.entries_mut().push(entry("b", Some("daily")));
+        catalog.entries_mut().push(entry("c", Some("hourly")));
+        catalog.entries_mut().push(entry("d", None));
+        assert_eq!(catalog.schedules(), vec!["daily", "hourly"]);
+    }
+
+    #[cfg(feature = "delta")]
+    #[tokio::test]
+    async fn test_checkpoint_merges_with_concurrent_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "catalog_merge_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let mut a = Catalog::new(&dir);
+        a.entries_mut().push(entry("t1", None));
+        a.entries_mut().push(entry("t2", None));
+        a.save().await.unwrap();
+
+        // Two independent processes load the same catalog
+        let mut p1 = Catalog::load(&dir).await.unwrap();
+        let mut p2 = Catalog::load(&dir).await.unwrap();
+
+        p1.checkpoint_extraction_state(
+            "dbo",
+            "t1",
+            StrategyState::ChangeTracking { last_version: 7 },
+        )
+        .await
+        .unwrap();
+        p2.checkpoint_extraction_state(
+            "dbo",
+            "t2",
+            StrategyState::ChangeTracking { last_version: 9 },
+        )
+        .await
+        .unwrap();
+
+        let merged = Catalog::load(&dir).await.unwrap();
+        assert_eq!(
+            merged.find("dbo", "t1").unwrap().extraction_state,
+            Some(StrategyState::ChangeTracking { last_version: 7 })
+        );
+        assert_eq!(
+            merged.find("dbo", "t2").unwrap().extraction_state,
+            Some(StrategyState::ChangeTracking { last_version: 9 })
+        );
+        let _ = fs::remove_dir_all(&dir).await;
     }
 }

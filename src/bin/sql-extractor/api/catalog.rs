@@ -30,6 +30,8 @@ pub struct UpdateEntryRequest {
     pub strategy: Option<ExtractionStrategy>,
     pub use_hashing: Option<bool>,
     pub watermark_column: Option<Option<String>>,
+    #[serde(default)]
+    pub schedule: Option<Option<String>>,
 }
 
 /// Response for refresh operation
@@ -130,6 +132,7 @@ pub async fn update_entry(
         strategy: request.strategy,
         use_hashing: request.use_hashing,
         watermark_column: request.watermark_column,
+        schedule: request.schedule,
     };
 
     if catalog.update_entry(&schema, &table, update) {

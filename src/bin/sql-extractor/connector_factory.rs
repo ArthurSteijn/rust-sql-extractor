@@ -15,6 +15,7 @@ pub enum ConnectorKind {
     Adbc,
 }
 
+#[cfg_attr(not(feature = "ui"), allow(dead_code))]
 impl ConnectorKind {
     pub fn as_str(self) -> &'static str {
         match self {

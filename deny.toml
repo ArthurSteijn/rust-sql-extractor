@@ -5,11 +5,6 @@ ignore = [
     # Upstream object_store 0.13.2 (pulled by deltalake 1.1) pins quick-xml 0.39.4.
     { id = "RUSTSEC-2026-0194", reason = "Transitive via deltalake -> object_store 0.13.2; awaiting upstream quick-xml >=0.41 bump" },
     { id = "RUSTSEC-2026-0195", reason = "Transitive via deltalake -> object_store 0.13.2; awaiting upstream quick-xml >=0.41 bump" },
-    # Upstream tiberius 0.13.0 -> winauth 0.0.5 pulls rand 0.7.3 (rand::rng() does not exist in 0.7).
-    { id = "RUSTSEC-2026-0097", reason = "Transitive via tiberius -> winauth -> rand 0.7.3; unaffected API" },
-    # Unmaintained informational notices tracked upstream / queued for jiff migration.
+    # Unmaintained informational notice tracked upstream / queued for jiff migration.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; jiff migration planned" },
-    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained notice via arrow-array" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained notice via deltalake/object_store" },
-    { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 unmaintained notice via validator_derive" },
 ]

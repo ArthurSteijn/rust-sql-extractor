@@ -28,11 +28,12 @@ async fn async_main() -> Result<()> {
     // Load .env file if present
     let _ = dotenvy::dotenv();
 
-    // Initialize tracing
+    // Initialize tracing (quiet noisy Delta kernel / DataFusion internals unless RUST_LOG overrides)
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive(tracing::Level::INFO.into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("info,buoyant_kernel=warn,datafusion=warn")
+            }),
         )
         .init();
 
@@ -80,6 +81,8 @@ async fn async_main() -> Result<()> {
             force_full,
             track_deletes,
             auto_reseed_on_gap,
+            schedule,
+            no_catalog_save,
         } => {
             let conn = connection.ok_or_else(|| {
                 anyhow::anyhow!(
@@ -91,16 +94,33 @@ async fn async_main() -> Result<()> {
                 cli.connector,
                 cli.adbc_driver.as_deref(),
                 tables.as_deref(),
+                schedule.as_deref(),
                 batch_size,
                 commands::extract::RunOptions {
                     concurrency: concurrency as usize,
                     force_full,
                     track_deletes,
                     auto_reseed_on_gap,
+                    save_catalog: !no_catalog_save,
                 },
                 &format,
                 &cli.output,
                 &cli.catalog_dir,
+            )
+            .await?;
+        }
+        Commands::Tables {
+            schedule,
+            format,
+            all,
+            list_schedules,
+        } => {
+            commands::tables::run(
+                &cli.catalog_dir,
+                schedule.as_deref(),
+                &format,
+                all,
+                list_schedules,
             )
             .await?;
         }

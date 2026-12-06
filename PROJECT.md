@@ -104,6 +104,10 @@ To Do List
   - [x] Add a data preview feature in the UI to show a sample of the extracted data for a table. *(Implemented: /api/catalog/:schema/:table/preview endpoint, DataPreviewModal in UI showing sample rows with limit parameter, total row count context)*
   - [x] Add a table-specific extraction view (e.g., an Extractions / Run History tab in the table detail panel alongside Strategy & Filter, Schema & Columns, Data Preview, and Row Validation) showing past extraction runs, status, method, row counts, duration, and query for the selected table. *(Implemented: `GET /api/catalog/{schema}/{table}/runs` endpoint and `TableHistoryTab` in `TableInspector`)*
   - [x] Enhance Data Preview in the UI to show a `[source]` reference, add the option to preview extracted (target) data, and add filtering for the previewed data. *(Implemented: `side=source|target`, `filter`, `limit` on `/api/catalog/{schema}/{table}/preview`, `[source]`/`[target]` reference + query chip, AST-validated server-side filtering, and quick search/sort in `DataPreviewTab`)*
+  - [x] Add per-table and total CLI extraction duration + throughput (`rows/s`) logging, quiet `buoyant_kernel`/`datafusion` default log filters, and Azure SQL Serverless handshake timeout retry.
+  - [ ] Add structured JSON logging mode (`--log-format json`) for log aggregators (Datadog, Loki, ELK).
+  - [ ] Add machine-readable CLI run summary output (`--summary-file` / Airflow XCom JSON) with per-table rows, duration, and status.
+  - [ ] Add optional Delta output stats (table size and Parquet file count) to extraction summaries.
 - **Performance & Optimization**
   - [x] Upgrade deltalake to 0.30 *(Completed: Upgraded from 0.26 to 0.30, fixed breaking API changes - DeltaOps deprecated in favor of DeltaTable methods, URL type required, StructType::try_new)*
     - [x] Upgrade Cargo.toml dependency to 0.30

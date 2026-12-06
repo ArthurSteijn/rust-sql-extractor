@@ -385,14 +385,14 @@ pub(crate) fn compute_retry_backoff_secs(attempt: u32) -> u64 {
 }
 
 pub(crate) fn is_transient_wakeup_error_msg(code: Option<u32>, msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
     code == Some(40613)
-        || msg
-            .to_ascii_lowercase()
-            .contains("is not currently available")
+        || lower.contains("is not currently available")
+        || lower.contains("the connection handshake")
 }
 
 /// Helper to connect a Tiberius client, retrying if transient Azure SQL Serverless
-/// auto-resume error 40613 occurs.
+/// auto-resume error 40613 or a cold-start handshake timeout occurs.
 async fn connect_client(conn_str: &str) -> Result<Client<tokio_util::compat::Compat<TcpStream>>> {
     let (host, port) = parse_host_port(conn_str);
     let mut attempts = 0;
@@ -402,7 +402,8 @@ async fn connect_client(conn_str: &str) -> Result<Client<tokio_util::compat::Com
         attempts += 1;
         let tcp = TcpStream::connect((host.as_str(), port)).await?;
         let tcp = tcp.compat();
-        let config = tiberius::Config::from_ado_string(conn_str)?;
+        let mut config = tiberius::Config::from_ado_string(conn_str)?;
+        config.handshake_timeout(Some(std::time::Duration::from_secs(30)));
 
         match Client::connect(config, tcp).await {
             Ok(client) => return Ok(client),
@@ -648,6 +649,10 @@ mod tests {
         assert!(is_transient_wakeup_error_msg(
             Some(0),
             "Database 'adventureworks' on server 'srv' is not currently available."
+        ));
+        assert!(is_transient_wakeup_error_msg(
+            None,
+            "the connection handshake (prelogin, TLS negotiation and login) did not complete within 15s"
         ));
         assert!(!is_transient_wakeup_error_msg(
             Some(18456),

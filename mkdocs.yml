@@ -54,6 +54,7 @@ nav:
     - Methods Details: EXTRACTION_METHODS.md
   - Catalog: CATALOG.md
   - Schedules: SCHEDULES.md
+  - Airflow & Containers: AIRFLOW.md
   - Examples: EXAMPLES.md
   - Advanced:
     - Future Optimizations: FUTURE_OPTIMIZATIONS.md

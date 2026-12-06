@@ -1,0 +1,15 @@
+# Optional ReadWriteMany PVC for writable shared catalog state across pods.
+# Pair with SQL_EXTRACTOR_CATALOG_PVC=sql-extractor-catalog-pvc and
+# SQL_EXTRACTOR_NO_CATALOG_SAVE=false on the Airflow scheduler/workers.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sql-extractor-catalog-pvc
+  namespace: data-pipelines
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 1Gi
+  # storageClassName: azurefile-csi

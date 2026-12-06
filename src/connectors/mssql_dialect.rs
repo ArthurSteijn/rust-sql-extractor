@@ -229,8 +229,26 @@ pub fn format_watermark_literal(
             })?;
             let trimmed = val.trim();
             if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
-                let truncated = dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-                return Ok(format!("'{}'", truncated));
+                let base = dt.format("%Y-%m-%d %H:%M:%S");
+                let subsec = format!("{:09}", dt.timestamp_subsec_nanos());
+                let frac = subsec[..7].trim_end_matches('0');
+                let ts = if frac.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{}.{}", base, frac)
+                };
+                if dt.offset().local_minus_utc() != 0 {
+                    return Ok(format!(
+                        "CAST('{}{}' AS DATETIMEOFFSET(7))",
+                        ts,
+                        dt.format("%:z")
+                    ));
+                }
+                return if frac.len() > 3 {
+                    Ok(format!("CAST('{}' AS DATETIME2(7))", ts))
+                } else {
+                    Ok(format!("'{}'", ts))
+                };
             }
             if trimmed.is_empty()
                 || !trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
@@ -240,13 +258,36 @@ pub fn format_watermark_literal(
             {
                 anyhow::bail!("Invalid DateTime watermark value: {}", last_value);
             }
-            let clean = trimmed
-                .replace('T', " ")
-                .replace('Z', "")
-                .chars()
-                .take(23)
-                .collect::<String>();
-            Ok(format!("'{}'", clean))
+            let clean = trimmed.trim_end_matches('Z').replace('T', " ");
+            let mut parts = clean.split('.');
+            let base = parts.next().unwrap_or("");
+            let frac_raw = parts.next();
+            if parts.next().is_some() || base.is_empty() || base.len() > 19 {
+                anyhow::bail!("Invalid DateTime watermark value: {}", last_value);
+            }
+            let frac: String = match frac_raw {
+                Some(f) => {
+                    if !f.chars().all(|c| c.is_ascii_digit()) {
+                        anyhow::bail!("Invalid DateTime watermark value: {}", last_value);
+                    }
+                    f.chars()
+                        .take(7)
+                        .collect::<String>()
+                        .trim_end_matches('0')
+                        .to_string()
+                }
+                None => String::new(),
+            };
+            let ts = if frac.is_empty() {
+                base.to_string()
+            } else {
+                format!("{}.{}", base, frac)
+            };
+            if frac.len() > 3 {
+                Ok(format!("CAST('{}' AS DATETIME2(7))", ts))
+            } else {
+                Ok(format!("'{}'", ts))
+            }
         }
         WatermarkType::RowVersion => {
             if let Some(n) = last_value.as_u64() {

@@ -82,6 +82,36 @@ pub enum Commands {
         /// Automatically re-run a full baseline if incremental retention has expired
         #[arg(long)]
         auto_reseed_on_gap: bool,
+
+        /// Only extract catalog tables tagged with this schedule (e.g. "hourly").
+        /// Combined with --tables, acts as an intersection.
+        #[arg(long, env = "SQL_EXTRACTOR_SCHEDULE")]
+        schedule: Option<String>,
+
+        /// Treat the catalog as read-only: don't write extraction state back to
+        /// entries.json (state is still committed to the Delta log). Use when the
+        /// catalog is mounted read-only, e.g. from a Kubernetes ConfigMap.
+        #[arg(long, env = "SQL_EXTRACTOR_NO_CATALOG_SAVE")]
+        no_catalog_save: bool,
+    },
+
+    /// List catalog tables (for orchestrators like Airflow); no DB connection needed
+    Tables {
+        /// Only list tables tagged with this schedule
+        #[arg(long)]
+        schedule: Option<String>,
+
+        /// Output format: json, text
+        #[arg(long, short, default_value = "json")]
+        format: String,
+
+        /// Include disabled tables
+        #[arg(long)]
+        all: bool,
+
+        /// List distinct schedule tags instead of tables
+        #[arg(long)]
+        list_schedules: bool,
     },
 
     /// Start the server (scheduler + web UI)
@@ -180,6 +210,44 @@ mod tests {
         }
 
         assert!(Cli::try_parse_from(["sql-extractor", "extract", "--concurrency", "0"]).is_err());
+    }
+
+    #[test]
+    fn test_extract_schedule_and_catalog_flags() {
+        let cli = Cli::try_parse_from([
+            "sql-extractor",
+            "extract",
+            "--tables",
+            "SalesLT.Customer",
+            "--schedule",
+            "hourly",
+            "--no-catalog-save",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Extract {
+                tables,
+                schedule,
+                no_catalog_save,
+                ..
+            } => {
+                assert_eq!(tables.as_deref(), Some("SalesLT.Customer"));
+                assert_eq!(schedule.as_deref(), Some("hourly"));
+                assert!(no_catalog_save);
+            }
+            _ => panic!("expected extract"),
+        }
+
+        let cli = Cli::try_parse_from(["sql-extractor", "tables", "--schedule", "daily"]).unwrap();
+        match cli.command {
+            Commands::Tables {
+                schedule, format, ..
+            } => {
+                assert_eq!(schedule.as_deref(), Some("daily"));
+                assert_eq!(format, "json");
+            }
+            _ => panic!("expected tables"),
+        }
     }
 
     #[test]

@@ -1,0 +1,71 @@
+services:
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:-Strong!Password123}"
+      MSSQL_PID: "Developer"
+      MSSQL_AGENT_ENABLED: "true"
+    ports:
+      - "1433:1433"
+    networks:
+      - sql_extractor_airflow
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' || exit 1",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  airflow:
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    command: standalone
+    depends_on:
+      mssql:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    group_add:
+      - "${DOCKER_GID:-989}"
+    networks:
+      - sql_extractor_airflow
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - sql_extractor_catalog:/opt/airflow/catalog
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      SQL_EXTRACTOR_OPERATOR: "docker"
+      SQL_EXTRACTOR_IMAGE: "${SQL_EXTRACTOR_IMAGE:-sql-extractor:headless}"
+      SQL_EXTRACTOR_CATALOG_PATH: "/opt/airflow/catalog/entries.json"
+      SQL_EXTRACTOR_OUTPUT_URI: "${SQL_EXTRACTOR_OUTPUT_URI:-/var/lib/sql-extractor/output}"
+      SQL_EXTRACTOR_EXECUTION_MODE: "${SQL_EXTRACTOR_EXECUTION_MODE:-per_table}"
+      SQL_EXTRACTOR_NO_CATALOG_SAVE: "${SQL_EXTRACTOR_NO_CATALOG_SAVE:-true}"
+      SQL_EXTRACTOR_DOCKER_NETWORK: "sql_extractor_airflow"
+      SQL_EXTRACTOR_CATALOG_VOLUME: "sql_extractor_catalog"
+      SQL_EXTRACTOR_OUTPUT_VOLUME: "sql_extractor_output"
+      MSSQL_CONN: "${MSSQL_CONN:-server=mssql,1433;database=TestDb;user=sa;password=Strong!Password123;TrustServerCertificate=true}"
+      AZURE_CLIENT_ID: "${AZURE_CLIENT_ID:-}"
+      AZURE_CLIENT_SECRET: "${AZURE_CLIENT_SECRET:-}"
+      AZURE_TENANT_ID: "${AZURE_TENANT_ID:-}"
+      AZURE_STORAGE_TOKEN: "${AZURE_STORAGE_TOKEN:-}"
+      ONELAKE_BEARER_TOKEN: "${ONELAKE_BEARER_TOKEN:-}"
+      AZURE_STORAGE_ACCOUNT_KEY: "${AZURE_STORAGE_ACCOUNT_KEY:-}"
+      AZURE_STORAGE_SAS_TOKEN: "${AZURE_STORAGE_SAS_TOKEN:-}"
+      SQL_EXTRACTOR_AZURE_AUTH: "${SQL_EXTRACTOR_AZURE_AUTH:-}"
+
+networks:
+  sql_extractor_airflow:
+    name: sql_extractor_airflow
+
+volumes:
+  sql_extractor_catalog:
+    name: sql_extractor_catalog
+  sql_extractor_output:
+    name: sql_extractor_output

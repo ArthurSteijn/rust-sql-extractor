@@ -32,7 +32,9 @@ jobs:
         run: cargo fmt -- --check
 
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: |
+          cargo clippy --all-targets --all-features -- -D warnings
+          cargo clippy --all-targets --no-default-features --features mssql,delta -- -D warnings
 
       - name: Check feature matrix
         run: |
@@ -88,7 +90,7 @@ jobs:
       - name: Install cargo-deny
         uses: taiki-e/install-action@cargo-deny
       - name: Check Rust advisories
-        run: cargo deny check advisories
+        run: cargo deny --all-features check advisories
 
   integration-mssql:
     runs-on: ubuntu-latest

@@ -1,0 +1,34 @@
+# Build artifacts & local state
+target/
+output/
+catalog/
+test_outputs/
+
+# Frontend / UI assets (unused in headless builds)
+ui/
+ui-react/
+
+# Docs, deploy manifests, tests & tooling
+docs/
+wiki/
+deploy/
+scripts/
+tests/
+graphify-out/
+.git/
+.github/
+.agent/
+.agents/
+.superpowers/
+.worktrees/
+
+# Secrets & local config
+.env
+.env.*
+
+# Misc repo files not needed by cargo build --no-default-features
+*.md
+*.log
+mkdocs.yml
+deny.toml
+rust-toolchain.toml

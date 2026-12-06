@@ -1,0 +1,35 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: airflow-extractor
+  namespace: data-pipelines
+  # Optional for AKS Workload Identity:
+  # annotations:
+  #   azure.workload.identity/client-id: "<AZURE_CLIENT_ID>"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sql-extractor-pod-runner
+  namespace: data-pipelines
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: airflow-extractor-pod-runner
+  namespace: data-pipelines
+subjects:
+  - kind: ServiceAccount
+    name: airflow-extractor
+    namespace: data-pipelines
+roleRef:
+  kind: Role
+  name: sql-extractor-pod-runner
+  apiGroup: rbac.authorization.k8s.io
