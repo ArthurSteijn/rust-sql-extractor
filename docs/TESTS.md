@@ -1,167 +1,71 @@
 # Test Documentation
 
-This document describes all integration tests in the **rust-sql-extractor** project.
+This document describes the unit and integration test suites in **rust-sql-extractor**.
 
 ---
 
-## Test Files Overview
+## Integration Test Suites Overview
 
-| File | Feature Flag | Test Count | Description |
-|------|--------------|------------|-------------|
-| [`integration_metadata.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_metadata.rs) | `mssql`, `delta` | 10 | Metadata extraction, schema discovery, and data extraction |
-| [`integration_mssql.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_mssql.rs) | `mssql`, `delta` | 4 | Core MSSQL connectivity and data export |
+| File | Feature Flag | Tests | Description |
+|------|--------------|-------|-------------|
+| [`integration_metadata.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_metadata.rs) | `mssql`, `delta` | 5 | Metadata extraction, enhanced schema discovery, and `ExtractionAdvisor` |
+| [`integration_extraction.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_extraction.rs) | `mssql`, `delta` | 8 | Writer formats, Delta extraction, row hashing, catalog workflow, CDC merge & force-full |
+| [`integration_mssql.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_mssql.rs) | `mssql` *(+ OneLake env tests)* | 5 | Connectivity smoke tests, schema diagnostics, and optional OneLake extraction tests |
+| [`integration_adbc.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_adbc.rs) | `adbc`, `delta` | 1 | Live Arrow ADBC extraction to Delta Lake |
 
----
-
-## Metadata Tests (`mssql` feature)
-
-### `test_metadata_extraction`
-**Purpose**: Validates the core metadata extraction pipeline.
-
-- Extracts database-level metadata to JSON Lines
-- Extracts column metadata including primary key information
-- Verifies output files contain expected fields (`DatabaseName`, `TABLE_NAME`, `IS_PRIMARY_KEY`)
+In addition, **unit tests** run without external database dependencies across `src/lib.rs` (68 tests) and `src/bin/sql-extractor` (33 tests).
 
 ---
 
-### `test_table_metadata_extraction`
-**Purpose**: Ensures table-level metadata extraction works independently of column details.
+## Metadata Tests (`integration_metadata.rs`)
 
-- Extracts table metadata (schema, name, type) without column information
-- Validates output contains `TABLE_SCHEMA`, `TABLE_NAME`, `TABLE_TYPE`
-- Confirms column details (`COLUMN_NAME`) are excluded
-
----
-
-### `test_format_switching`
-**Purpose**: Verifies the `WriterFormat` abstraction supports multiple output formats.
-
-- Writes table metadata to **JSON Lines** format
-- Writes table metadata to **CSV** format
-- Confirms both outputs contain expected schema information
+- **`test_metadata_extraction`** — Extracts database-level and column metadata (including primary keys) to JSON Lines.
+- **`test_table_metadata_extraction`** — Extracts table names/types (`TABLE_SCHEMA`, `TABLE_NAME`, `TABLE_TYPE`) cleanly without column rows.
+- **`test_format_switching`** — Verifies `WriterFormat` output across **JSON Lines** and **CSV**.
+- **`test_enhanced_schema_discovery`** — Verifies discovery of primary keys, foreign keys, indexes, CDC status, and Change Tracking status.
+- **`test_extraction_advisor`** — Validates `ExtractionAdvisor` recommendations across database tables (`Cdc`, `ChangeTracking`, `Watermark`, `FullExtract`).
 
 ---
 
-### `test_enhanced_schema_discovery`
-**Purpose**: Tests comprehensive database schema discovery capabilities.
+## Data Extraction Tests (`integration_extraction.rs`)
 
-| Feature | Verified Fields |
-|---------|-----------------|
-| Primary Keys | `CONSTRAINT_NAME` |
-| Foreign Keys | `FK_NAME`, `REFERENCED_TABLE` |
-| Indexes | `INDEX_NAME` |
-| CDC Status | `DATABASE_CDC_ENABLED`, `TABLE_CDC_ENABLED` |
-| Change Tracking | `DATABASE_CT_ENABLED`, `TABLE_CT_ENABLED` |
-
----
-
-### `test_extraction_advisor`
-**Purpose**: Validates the `ExtractionAdvisor` recommends optimal extraction strategies.
-
-- Analyzes all database tables
-- Outputs extraction advice to JSON Lines
-- Provides strategy recommendations (CDC, Change Tracking, Watermark, Full Extract)
+- **`test_extract_to_writers`** — Validates streaming extraction to CSV and JSON Lines files.
+- **`test_extract_to_delta`** — End-to-end Delta Lake table creation (`_delta_log/` + Parquet output).
+- **`test_data_extraction`** — Extracts `SalesLT.Address` via `DataExtractor`, validating Delta output and persisted `ExtractionState` inside `_delta_log`.
+- **`test_hash_extract_via_lib`** & **`test_hash_extract_via_cli`** — Verifies `_row_hash` SHA-256 hashing and incremental upsert merging via both the Rust library and `sql-extractor` CLI.
+- **`test_catalog_workflow`** — Tests `Catalog::refresh()` -> `Catalog::save()`, user overrides (disabling a table), and catalog-driven extraction.
+- **`test_cdc_merge_extraction`** — Discovers CDC-enabled tables and verifies incremental upsert/delete merges with `track_deletes: true`.
+- **`test_force_full_cdc_extraction`** — Tests `force_full: true` baseline extraction on a CDC-enabled table and captures the resulting `0x...` LSN cursor.
 
 ---
 
-## Data Extraction Tests (`mssql` + `delta` features)
+## MSSQL & OneLake Tests (`integration_mssql.rs`)
 
-### `test_data_extraction`
-**Purpose**: End-to-end test for data extraction to Delta Lake.
-
-1. Gets extraction advice for `SalesLT.Address`
-2. Extracts data using `DataExtractor`
-3. Verifies Delta table directory created
-4. Verifies state file persisted (`_state/SalesLT.Address.json`)
-5. Confirms rows extracted successfully
+- **`mssql_smoke_connect`** — Establishes a Tiberius TCP/TLS connection and runs `SELECT 1 as n`.
+- **`mssql_discover_and_extract`** — Discovers `SalesOrderHeader` schema and extracts typed batches.
+- **`test_schema_diagnostic`** — Diagnostic check for schema/table listing queries.
+- **`test_customer_extract_to_onelake`** & **`test_address_extract_to_onelake`** — Live Microsoft Fabric OneLake writes (require OneLake / Azure env vars).
 
 ---
 
-### `test_catalog_workflow`
-**Purpose**: Tests the catalog-driven extraction workflow.
+## ADBC Tests (`integration_adbc.rs`)
 
-1. **Phase 1**: Refreshes catalog from database metadata
-2. Saves catalog to `entries.json`
-3. Simulates user intervention (disables `SalesLT.ProductDescription`)
-4. **Phase 2**: Extracts only enabled tables with `Watermark` strategy
-5. Verifies extraction completes for at least one table
-
----
-
-### `test_cdc_merge_extraction`
-**Purpose**: Validates CDC (Change Data Capture) extraction with merge support.
-
-- Dynamically discovers CDC-enabled tables from `cdc.change_tables`
-- Verifies `ExtractionStrategy::Cdc` is recommended
-- Extracts with `track_deletes: true` (uses `MergeDeltaWriter`)
-- Confirms Delta table and state file created
-- Validates LSN tracking in state
-
----
-
-### `test_force_full_cdc_extraction`
-**Purpose**: Tests initial full load for CDC tables before incremental extraction.
-
-- Finds a CDC-enabled table
-- Extracts with `force_full: true` to load all current rows
-- Captures current LSN for subsequent incremental runs
-- Validates LSN format (`0x...` hex) in state
-
----
-
-## MSSQL Integration Tests (`mssql` feature)
-
-### `mssql_smoke_connect`
-**Purpose**: Basic connectivity smoke test.
-
-- Parses connection string for host/port
-- Establishes TCP connection to SQL Server
-- Executes `SELECT 1 as n` query
-- Validates result equals `1`
-
----
-
-### `mssql_discover_and_extract`
-**Purpose**: Tests schema discovery and basic data extraction.
-
-- Discovers schema for `SalesOrderHeader`
-- Validates columns exist (`SalesOrderID`, `OrderDate`)
-- Extracts batches from `SalesLT.SalesOrderHeader`
-- Confirms batches contain data
-
----
-
-### `mssql_extract_to_writers`
-**Purpose**: Validates data export to multiple file formats.
-
-| Format | Output File | Validation |
-|--------|-------------|------------|
-| CSV | `sales_orders.csv` | Contains `SalesOrderID` header |
-| JSON Lines | `sales_orders.jsonl` | Each line is valid JSON |
-
----
-
-### `mssql_extract_to_delta`
-**Purpose**: End-to-end Delta Lake file generation.
-
-- Extracts `SalesLT.SalesOrderHeader` to Delta format
-- Uses `DeltaWriter` with batch size 5
-- Verifies at least one `.parquet` file created
+- **`adbc_live_extract_to_delta`** — Connects via an installed Arrow ADBC driver and streams `RecordBatch` data directly into `DeltaWriter`.
 
 ---
 
 ## Running the Tests
 
 ```bash
-# All MSSQL tests (requires MSSQL_CONN environment variable)
-cargo test --features mssql
+# Run all unit tests (no database required)
+cargo test --lib --bins --all-features
 
-# All MSSQL + Delta tests
-cargo test --features mssql,delta
+# Run CI integration tests (requires MSSQL_CONN)
+cargo test --test integration_mssql --test integration_metadata --test integration_extraction --features mssql,delta -- --nocapture
 
-# Specific test with output
-cargo test --features mssql,delta --test integration_metadata test_cdc_merge_extraction -- --nocapture
+# Run ADBC integration test (requires ADBC_CONN / driver)
+cargo test --test integration_adbc --features adbc,delta -- --nocapture
 ```
 
 > [!NOTE]
-> Tests require a valid `MSSQL_CONN` connection string in your environment or `.env` file. Tests gracefully skip if the connection string is not set.
+> Integration tests read `MSSQL_CONN` (or `ADBC_CONN`) from your environment or `.env` file and skip gracefully when not configured.

@@ -84,14 +84,10 @@ Best for: Tables with ModifiedDate/UpdatedAt that can't use CDC/CT
 - Delete tracking not needed
 - Moving to different database
 
-**⚠️ Datetime Precision Fix (Important!):**
-Previous versions failed with error:
-```
-Conversion failed when converting date and/or time from character string
-WHERE [ModifiedDate] > '2008-03-11 10:32:17.973333333'  ← Too many decimals!
-```
+**✅ Datetime Precision Handling (`DATETIME` vs. `DATETIME2(7)`):**
+Naive timestamp formatting can fail against SQL Server `datetime` columns (`Conversion failed when converting date and/or time from character string`) or truncate sub-millisecond `datetime2(7)` values, causing incremental runs to re-extract boundary rows.
 
-Fix: Watermark values are now truncated to 3 decimal places (milliseconds) to match SQL Server's `datetime` type limit.
+`rust-sql-extractor` preserves up to 7 fractional sub-second digits when formatting incremental watermark bounds (`CAST('...' AS DATETIME2(7))` / `DATETIMEOFFSET(7)`), ensuring exact comparisons for both `DATETIME` and high-precision `DATETIME2(7)` / `DATETIMEOFFSET(7)` columns.
 
 ---
 

@@ -38,32 +38,34 @@ sql-extractor schedule --catalog-dir ./catalog --output ./output
 
 ## Cron Expression Syntax
 
-**6-field format with seconds:** `second minute hour day-of-month month day-of-week`
+Both standard **5-field Unix cron** and **6-field cron (with leading seconds)** are supported. Standard 5-field expressions (`minute hour day-of-month month day-of-week`, e.g. `0 2 * * *`) are automatically normalized to 6-field expressions by prepending `0` seconds (`0 0 2 * * *`) before passing them to `tokio-cron-scheduler`.
+
+| Format | Fields | Example |
+|--------|--------|---------|
+| **5-field** *(recommended)* | `minute hour day-of-month month day-of-week` | `0 2 * * *` *(Daily at 02:00:00)* |
+| **6-field** | `second minute hour day-of-month month day-of-week` | `*/30 * * * * *` *(Every 30 seconds)* |
 
 | Field | Values | Special Characters |
 |-------|--------|--------------------|
-| Second | 0–59 | `*` `,` `-` `/` |
+| Second *(6-field only)* | 0–59 | `*` `,` `-` `/` |
 | Minute | 0–59 | `*` `,` `-` `/` |
 | Hour | 0–23 | `*` `,` `-` `/` |
 | Day of Month | 1–31 | `*` `,` `-` `/` |
 | Month | 1–12 | `*` `,` `-` `/` |
 | Day of Week | 0–6 (Sun=0) | `*` `,` `-` `/` |
 
-> **Note:** Unlike traditional Unix cron (5 fields), this uses a 6-field format with **seconds** first. This is required by the `tokio-cron-scheduler` library.
-
 ### Common Patterns
 
 | Expression | Meaning |
 |-----------|---------|
-| `0 0 9 * * *` | Daily at 9:00:00 AM |
-| `0 0 * * * *` | Every hour at :00:00 |
-| `0 0 */6 * * *` | Every 6 hours |
-| `0 0 0 * * 0` | Weekly on Sunday at midnight |
-| `0 0 0 1 * *` | Monthly on the 1st at midnight |
-| `0 30 2 * * 1-5` | Weekdays at 2:30:00 AM |
-| `0 0 8,20 * * *` | Twice daily at 8:00 AM and 8:00 PM |
-| `0 */1 * * * *` | Every minute |
-| `*/30 * * * * *` | Every 30 seconds |
+| `0 9 * * *` | Daily at 9:00 AM |
+| `0 * * * *` | Every hour at :00 |
+| `0 */6 * * *` | Every 6 hours |
+| `0 0 * * 0` | Weekly on Sunday at midnight |
+| `0 0 1 * *` | Monthly on the 1st at midnight |
+| `30 2 * * 1-5` | Weekdays at 2:30 AM |
+| `0 8,20 * * *` | Twice daily at 8:00 AM and 8:00 PM |
+| `*/30 * * * * *` | Every 30 seconds *(6-field)* |
 
 ## REST API
 

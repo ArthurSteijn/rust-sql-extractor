@@ -13,8 +13,19 @@ A Rust library and CLI tool for extracting structured data from SQL databases (M
 ## Installation
 
 ### Prerequisites
-- Rust 1.75+ (install via [rustup](https://rustup.rs/))
-- Access to a SQL Server database
+- Rust 1.85+ (Edition 2024; install via [rustup](https://rustup.rs/))
+- Access to a SQL Server database (or Docker for headless container runs)
+
+### Pre-Built Binaries & Headless Container
+
+Download pre-built binaries from [GitHub Releases](https://github.com/ArthurSteijn/rust-sql-extractor/releases), or pull the headless container image (compiled without the Web UI for Apache Airflow / Kubernetes pipelines):
+
+```bash
+docker pull ghcr.io/arthursteijn/sql-extractor:0.2.0
+docker run --rm ghcr.io/arthursteijn/sql-extractor:0.2.0 --help
+```
+
+See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADLS Gen2 / OneLake container deployment guides.
 
 ### Install CLI from Source
 
@@ -98,6 +109,12 @@ sql-extractor extract --tables "SalesLT.Customer,SalesLT.Product" --format delta
 # Extract to CSV
 sql-extractor extract --tables "SalesLT.Customer" --format csv --output ./exports
 
+# List catalog tables for orchestrators (optionally filtered by schedule tag)
+sql-extractor tables --schedule hourly --format json
+
+# Extract catalog tables concurrently with read-only catalog state recovery
+sql-extractor extract --schedule hourly --concurrency 4 --no-catalog-save
+
 # Launch the web UI (alias: `ui`)
 sql-extractor start --port 8080
 
@@ -118,9 +135,9 @@ sql-extractor schedule --api --port 8080
 | `--output`, `-o` | `./output` | Output directory for extracted data |
 | `--catalog-dir` | `./catalog` | Directory for persistent catalog state |
 
-## Library Usage
+## Usage Examples & Documentation
 
-See [`docs/EXAMPLES.md`](docs/EXAMPLES.md) for code examples.
+See [`docs/EXAMPLES.md`](docs/EXAMPLES.md) for progressive examples across **CLI**, **Airflow/Containers**, **Web UI/REST API**, and **Rust Library** usage, or browse the full docs under [`docs/`](docs/index.md).
 
 ## Development
 

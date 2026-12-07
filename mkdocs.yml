@@ -58,6 +58,5 @@ nav:
   - Examples: EXAMPLES.md
   - Advanced:
     - Future Optimizations: FUTURE_OPTIMIZATIONS.md
-    - Stack Overflow Fix: STACK_OVERFLOW_FIX.md
     - Tests: TESTS.md
     - Demo Database Seeding: DEMO_SEEDING.md
