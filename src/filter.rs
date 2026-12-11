@@ -186,6 +186,54 @@ fn tokenize(input: &str) -> Result<Vec<Token>> {
                 }
                 tokens.push(Token::Ident(ident));
             }
+            '"' => {
+                i += 1;
+                let mut ident = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        if i + 1 < chars.len() && chars[i + 1] == '"' {
+                            ident.push('"');
+                            i += 2;
+                        } else {
+                            closed = true;
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        ident.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if !closed || ident.trim().is_empty() {
+                    bail!("Invalid double-quoted column identifier in custom filter");
+                }
+                tokens.push(Token::Ident(ident));
+            }
+            '`' => {
+                i += 1;
+                let mut ident = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == '`' {
+                        if i + 1 < chars.len() && chars[i + 1] == '`' {
+                            ident.push('`');
+                            i += 2;
+                        } else {
+                            closed = true;
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        ident.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if !closed || ident.trim().is_empty() {
+                    bail!("Invalid backtick-quoted column identifier in custom filter");
+                }
+                tokens.push(Token::Ident(ident));
+            }
             c if c.is_ascii_digit()
                 || (c == '-' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) =>
             {
@@ -778,5 +826,63 @@ mod tests {
         );
         assert!(compile_datafusion_filter("x = 1; DROP TABLE t", None).is_err());
         assert!(compile_datafusion_filter("unknown = 1", Some(&cols)).is_err());
+    }
+
+    #[test]
+    fn test_double_quoted_identifiers_with_postgres_and_mssql_dialects() {
+        use crate::connectors::postgres_dialect::POSTGRES_DIALECT;
+
+        let cols = vec!["updated_at".to_string(), "is_active".to_string()];
+        let pg_sql = compile_custom_filter(
+            r#"WHERE "updated_at" > '2026-01-01' AND "is_active" = TRUE"#,
+            Some(&cols),
+            &POSTGRES_DIALECT,
+        )
+        .unwrap();
+        assert_eq!(
+            pg_sql,
+            r#"WHERE ("updated_at" > '2026-01-01' AND "is_active" = TRUE)"#
+        );
+
+        let mssql_sql = compile_custom_filter(
+            r#"WHERE "updated_at" > '2026-01-01' AND "is_active" = TRUE"#,
+            Some(&cols),
+            &MSSQL_DIALECT,
+        )
+        .unwrap();
+        assert_eq!(
+            mssql_sql,
+            "WHERE ([updated_at] > '2026-01-01' AND [is_active] = 1)"
+        );
+
+        assert!(compile_custom_filter(r#""unclosed > 1"#, None, &POSTGRES_DIALECT).is_err());
+    }
+
+    #[test]
+    fn test_backtick_quoted_identifiers_with_mysql_and_postgres_dialects() {
+        use crate::connectors::mysql_dialect::MYSQL_DIALECT;
+        use crate::connectors::postgres_dialect::POSTGRES_DIALECT;
+
+        let cols = vec!["updated_at".to_string(), "is_active".to_string()];
+        let mysql_sql = compile_custom_filter(
+            "WHERE `updated_at` > '2026-01-01' AND `is_active` = TRUE",
+            Some(&cols),
+            &MYSQL_DIALECT,
+        )
+        .unwrap();
+        assert_eq!(
+            mysql_sql,
+            "WHERE (`updated_at` > '2026-01-01' AND `is_active` = TRUE)"
+        );
+
+        let pg_sql = compile_custom_filter(
+            "WHERE `updated_at` > '2026-01-01'",
+            Some(&cols),
+            &POSTGRES_DIALECT,
+        )
+        .unwrap();
+        assert_eq!(pg_sql, r#"WHERE "updated_at" > '2026-01-01'"#);
+
+        assert!(compile_custom_filter("`unclosed > 1", None, &MYSQL_DIALECT).is_err());
     }
 }

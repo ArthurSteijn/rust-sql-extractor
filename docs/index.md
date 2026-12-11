@@ -1,11 +1,11 @@
 # rust-sql-extractor
 
-A high-performance Rust library, CLI, Web UI, and headless container for extracting SQL Server data to Delta Lake, Parquet, CSV, and JSON Lines formats.
+A high-performance Rust library, CLI, Web UI, and headless container for extracting structured data from **SQL Server**, **PostgreSQL**, **MySQL / MariaDB**, and **SQLite** to Delta Lake, Parquet, CSV, and JSON Lines formats.
 
 ## Features
 
 - **Metadata & Strategy Advisor** — Discovers schemas, tables, columns, primary/foreign keys, indexes, CDC, and Change Tracking status and selects optimal strategies (`Cdc`, `ChangeTracking`, `Watermark`, or `FullExtract`).
-- **Two Connector Backends** — Pure-Rust **Tiberius** (zero external drivers) or dynamic **Apache Arrow ADBC** streaming, switchable via CLI, env vars, or the Web UI.
+- **Native Multi-DB & ADBC Backends** — Pure-Rust / self-contained drivers for **MSSQL** (`tiberius`), **PostgreSQL** (`tokio-postgres` + `rustls`), **MySQL / MariaDB** (`mysql_async` + `rustls`), and **SQLite** (`rusqlite` bundled), plus dynamic **Apache Arrow ADBC** streaming, switchable via CLI, env vars, or the Web UI.
 - **Resumable Delta Lake Writes** — Incremental state persisted in both the catalog (`entries.json`) and atomic Delta `_delta_log` commit metadata, with optional ADLS Gen2 / Microsoft Fabric OneLake cloud storage targets.
 - **Multiple Execution Modes** — Embedded Web UI (`start`), built-in headless daemon (`schedule`), orchestrator-friendly CLI (`extract`, `tables`), and headless Docker image for Apache Airflow / Kubernetes.
 
@@ -13,16 +13,16 @@ A high-performance Rust library, CLI, Web UI, and headless container for extract
 
 ### Prerequisites
 
-- **Rust 1.85+** (Edition 2024; install via [rustup](https://rustup.rs/))
-- Access to a SQL Server / Azure SQL database (or use Docker for headless container runs)
+- **Rust 1.89+** (Edition 2024; install via [rustup](https://rustup.rs/))
+- Access to a supported database (**SQL Server / Azure SQL**, **PostgreSQL**, **MySQL / MariaDB**, or **SQLite** — or use Docker for headless container runs)
 
 ### Pre-Built Binaries & Container Image
 
 Download release archives (`tar.gz` / `zip`) from [GitHub Releases](https://github.com/ArthurSteijn/rust-sql-extractor/releases), or pull the headless container image:
 
 ```bash
-docker pull ghcr.io/arthursteijn/sql-extractor:0.2.0
-docker run --rm ghcr.io/arthursteijn/sql-extractor:0.2.0 --help
+docker pull ghcr.io/arthursteijn/sql-extractor:0.3.0
+docker run --rm ghcr.io/arthursteijn/sql-extractor:0.3.0 --help
 ```
 
 ### Install CLI from Source
@@ -32,19 +32,25 @@ docker run --rm ghcr.io/arthursteijn/sql-extractor:0.2.0 --help
 git clone https://github.com/ArthurSteijn/rust-sql-extractor.git
 cd rust-sql-extractor
 
-# Install with all features (MSSQL, Delta, Web UI, and ADBC runtime switching)
-cargo install --path . --locked --features mssql,delta,ui,adbc
+# Install with all features (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite, Delta, Web UI, and ADBC)
+cargo install --path . --locked --all-features
 
-# Or build headless CLI only (MSSQL + Delta)
-cargo build --release --locked --no-default-features --features mssql,delta
+# Or build headless CLI for selected connectors (e.g. MSSQL + Postgres + Delta)
+cargo build --release --locked --no-default-features --features mssql,postgres,delta
 ```
 
 ## Configuration
 
-Set your connection string via environment variable or a local `.env` file:
+Set your connection string via environment variable (`MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `SQLITE_CONN`, or `DATABASE_URL`) or a local `.env` file:
 
 ```powershell
+# SQL Server / Azure SQL
 $env:MSSQL_CONN = "server=tcp:your-server.database.windows.net,1433;database=yourdb;user=user;password=pass;encrypt=true;trust_server_certificate=false;"
+
+# PostgreSQL / MySQL / SQLite
+$env:POSTGRES_CONN = "postgres://user:pass@localhost:5432/mydb"
+$env:MYSQL_CONN    = "mysql://user:pass@localhost:3306/mydb"
+$env:SQLITE_CONN   = "sqlite:///path/to/app.sqlite"
 ```
 
 ## Quick CLI Usage
@@ -73,8 +79,8 @@ sql-extractor schedule --api --port 8080
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--connection` | `$MSSQL_CONN` | Database connection string |
-| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `adbc`) |
+| `--connection` | `$MSSQL_CONN` / `$POSTGRES_CONN` / `$MYSQL_CONN` / `$SQLITE_CONN` / `$DATABASE_URL` | Database connection string |
+| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `adbc`) |
 | `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
 | `--output`, `-o` | `./output` | Output directory or `abfss://` / OneLake URL |
 | `--catalog-dir` | `./catalog` | Directory for persistent catalog state |

@@ -6,11 +6,17 @@ use std::sync::Arc;
 /// Database driver backend selection for CLI and Web UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ConnectorKind {
-    /// Automatically choose ADBC for `adbc://` or `driver=` strings, otherwise Tiberius.
+    /// Automatically choose ADBC for `adbc://`/`driver=`, Postgres for `postgres://`, MySQL for `mysql://`, SQLite for `sqlite:`, otherwise Tiberius.
     #[default]
     Auto,
     /// Pure-Rust MSSQL TDS driver (`tiberius`, requires `--features mssql`).
     Tiberius,
+    /// Pure-Rust PostgreSQL driver (`tokio-postgres`, requires `--features postgres`).
+    Postgres,
+    /// Pure-Rust MySQL / MariaDB driver (`mysql_async`, requires `--features mysql`).
+    Mysql,
+    /// Embedded SQLite driver (`rusqlite`, requires `--features sqlite`).
+    Sqlite,
     /// Apache Arrow ADBC driver manager (requires `--features adbc`).
     Adbc,
 }
@@ -21,6 +27,9 @@ impl ConnectorKind {
         match self {
             ConnectorKind::Auto => "auto",
             ConnectorKind::Tiberius => "tiberius",
+            ConnectorKind::Postgres => "postgres",
+            ConnectorKind::Mysql => "mysql",
+            ConnectorKind::Sqlite => "sqlite",
             ConnectorKind::Adbc => "adbc",
         }
     }
@@ -29,10 +38,50 @@ impl ConnectorKind {
         match value.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(ConnectorKind::Auto),
             "tiberius" => Some(ConnectorKind::Tiberius),
+            "postgres" | "postgresql" => Some(ConnectorKind::Postgres),
+            "mysql" | "mariadb" => Some(ConnectorKind::Mysql),
+            "sqlite" | "sqlite3" => Some(ConnectorKind::Sqlite),
             "adbc" => Some(ConnectorKind::Adbc),
             _ => None,
         }
     }
+}
+
+/// Detect whether a connection string targets PostgreSQL (`postgres://...`, `postgresql://...`,
+/// or a libpq key-value string containing `dbname=`), excluding ADBC connection strings.
+pub fn is_postgres_connection_string(conn_str: &str) -> bool {
+    if is_adbc_connection_string(conn_str) {
+        return false;
+    }
+    let trimmed = conn_str.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+        return true;
+    }
+    trimmed.split_whitespace().any(|part| {
+        part.split_once('=')
+            .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("dbname") && !v.trim().is_empty())
+    })
+}
+
+/// Detect whether a connection string targets MySQL / MariaDB (`mysql://...` or `mariadb://...`),
+/// excluding ADBC connection strings.
+pub fn is_mysql_connection_string(conn_str: &str) -> bool {
+    if is_adbc_connection_string(conn_str) {
+        return false;
+    }
+    let lower = conn_str.trim().to_ascii_lowercase();
+    lower.starts_with("mysql://") || lower.starts_with("mariadb://")
+}
+
+/// Detect whether a connection string targets SQLite (`sqlite://...` or `sqlite:...`),
+/// excluding ADBC connection strings.
+pub fn is_sqlite_connection_string(conn_str: &str) -> bool {
+    if is_adbc_connection_string(conn_str) {
+        return false;
+    }
+    let lower = conn_str.trim().to_ascii_lowercase();
+    lower.starts_with("sqlite://") || lower.starts_with("sqlite:")
 }
 
 /// Detect whether a connection string targets ADBC (`adbc://...` or `driver=...`,
@@ -57,13 +106,20 @@ pub fn is_adbc_connection_string(conn_str: &str) -> bool {
 
 /// Resolve [`ConnectorKind::Auto`] to a concrete driver backend.
 ///
-/// Only auto-selects ADBC when the `adbc` feature is compiled in and the connection
-/// string explicitly targets ADBC (`adbc://...` or non-ODBC `driver=...`).
+/// Auto-selects ADBC for `adbc://...` / non-ODBC `driver=...`,
+/// PostgreSQL for `postgres://` / `postgresql://` / `dbname=...` (when compiled with `postgres`),
+/// and otherwise Tiberius (MSSQL).
 pub fn resolve_connector_kind(conn_str: &str, kind: ConnectorKind) -> ConnectorKind {
     match kind {
         ConnectorKind::Auto => {
             if cfg!(feature = "adbc") && is_adbc_connection_string(conn_str) {
                 ConnectorKind::Adbc
+            } else if cfg!(feature = "postgres") && is_postgres_connection_string(conn_str) {
+                ConnectorKind::Postgres
+            } else if cfg!(feature = "mysql") && is_mysql_connection_string(conn_str) {
+                ConnectorKind::Mysql
+            } else if cfg!(feature = "sqlite") && is_sqlite_connection_string(conn_str) {
+                ConnectorKind::Sqlite
             } else {
                 ConnectorKind::Tiberius
             }
@@ -97,6 +153,58 @@ pub fn create_connector(
                 )
             }
         }
+        ConnectorKind::Postgres => {
+            #[cfg(feature = "postgres")]
+            {
+                let _ = adbc_driver;
+                Ok(Arc::new(
+                    rust_sql_extractor::connectors::postgres_connector::PostgresConnector::new(
+                        conn_str,
+                    ),
+                ))
+            }
+            #[cfg(not(feature = "postgres"))]
+            {
+                let _ = adbc_driver;
+                anyhow::bail!(
+                    "PostgreSQL connector requested, but binary was built without the 'postgres' feature. Rebuild with --features postgres"
+                )
+            }
+        }
+        ConnectorKind::Mysql => {
+            #[cfg(feature = "mysql")]
+            {
+                let _ = adbc_driver;
+                Ok(Arc::new(
+                    rust_sql_extractor::connectors::mysql_connector::MysqlConnector::new(conn_str),
+                ))
+            }
+            #[cfg(not(feature = "mysql"))]
+            {
+                let _ = adbc_driver;
+                anyhow::bail!(
+                    "MySQL connector requested, but binary was built without the 'mysql' feature. Rebuild with --features mysql"
+                )
+            }
+        }
+        ConnectorKind::Sqlite => {
+            #[cfg(feature = "sqlite")]
+            {
+                let _ = adbc_driver;
+                Ok(Arc::new(
+                    rust_sql_extractor::connectors::sqlite_connector::SqliteConnector::new(
+                        conn_str,
+                    ),
+                ))
+            }
+            #[cfg(not(feature = "sqlite"))]
+            {
+                let _ = adbc_driver;
+                anyhow::bail!(
+                    "SQLite connector requested, but binary was built without the 'sqlite' feature. Rebuild with --features sqlite"
+                )
+            }
+        }
         ConnectorKind::Tiberius => {
             #[cfg(feature = "mssql")]
             {
@@ -111,7 +219,7 @@ pub fn create_connector(
             {
                 let _ = adbc_driver;
                 anyhow::bail!(
-                    "Tiberius MSSQL connector requested, but binary was built without the 'mssql' feature. Rebuild with --features mssql or pass --connector adbc"
+                    "Tiberius MSSQL connector requested, but binary was built without the 'mssql' feature. Rebuild with --features mssql or pass --connector postgres / --connector mysql / --connector sqlite / --connector adbc"
                 )
             }
         }
@@ -119,10 +227,42 @@ pub fn create_connector(
     }
 }
 
-/// Mask secrets across both ADO-style MSSQL strings and ADBC URIs.
+/// Mask secrets across ADO-style MSSQL strings, PostgreSQL/MySQL/SQLite URIs, and ADBC URIs.
 #[allow(dead_code)]
 pub fn mask_any_connection_string(conn_str: &str) -> String {
-    if is_adbc_connection_string(conn_str) || conn_str.contains("://") {
+    if is_adbc_connection_string(conn_str) {
+        #[cfg(feature = "adbc")]
+        {
+            return rust_sql_extractor::connectors::adbc_connector::mask_adbc_connection_string(
+                conn_str,
+            );
+        }
+    }
+    if is_postgres_connection_string(conn_str) {
+        #[cfg(feature = "postgres")]
+        {
+            return rust_sql_extractor::connectors::postgres_connector::mask_postgres_connection_string(
+                conn_str,
+            );
+        }
+    }
+    if is_mysql_connection_string(conn_str) {
+        #[cfg(feature = "mysql")]
+        {
+            return rust_sql_extractor::connectors::mysql_connector::mask_mysql_connection_string(
+                conn_str,
+            );
+        }
+    }
+    if is_sqlite_connection_string(conn_str) {
+        #[cfg(feature = "sqlite")]
+        {
+            return rust_sql_extractor::connectors::sqlite_connector::mask_sqlite_connection_string(
+                conn_str,
+            );
+        }
+    }
+    if conn_str.contains("://") {
         #[cfg(feature = "adbc")]
         {
             return rust_sql_extractor::connectors::adbc_connector::mask_adbc_connection_string(
@@ -140,10 +280,56 @@ pub fn mask_any_connection_string(conn_str: &str) -> String {
     }
 }
 
-/// Extract database name from either ADO-style MSSQL strings or ADBC URIs.
+/// Extract database name from ADO-style MSSQL strings, PostgreSQL/MySQL/SQLite URIs, or ADBC URIs.
 #[allow(dead_code)]
 pub fn extract_any_database_name(conn_str: &str) -> Option<String> {
-    if is_adbc_connection_string(conn_str) || conn_str.contains("://") {
+    if is_adbc_connection_string(conn_str) {
+        #[cfg(feature = "adbc")]
+        {
+            if let Some(db) =
+                rust_sql_extractor::connectors::adbc_connector::extract_adbc_database_name(conn_str)
+            {
+                return Some(db);
+            }
+        }
+    }
+    if is_postgres_connection_string(conn_str) {
+        #[cfg(feature = "postgres")]
+        {
+            if let Some(db) =
+                rust_sql_extractor::connectors::postgres_connector::extract_postgres_database_name(
+                    conn_str,
+                )
+            {
+                return Some(db);
+            }
+        }
+    }
+    if is_mysql_connection_string(conn_str) {
+        #[cfg(feature = "mysql")]
+        {
+            if let Some(db) =
+                rust_sql_extractor::connectors::mysql_connector::extract_mysql_database_name(
+                    conn_str,
+                )
+            {
+                return Some(db);
+            }
+        }
+    }
+    if is_sqlite_connection_string(conn_str) {
+        #[cfg(feature = "sqlite")]
+        {
+            if let Some(db) =
+                rust_sql_extractor::connectors::sqlite_connector::extract_sqlite_database_name(
+                    conn_str,
+                )
+            {
+                return Some(db);
+            }
+        }
+    }
+    if conn_str.contains("://") {
         #[cfg(feature = "adbc")]
         {
             if let Some(db) =
@@ -160,6 +346,66 @@ pub fn extract_any_database_name(conn_str: &str) -> Option<String> {
     #[cfg(not(feature = "mssql"))]
     {
         None
+    }
+}
+
+/// Extract server host name from ADO-style MSSQL strings, PostgreSQL/MySQL/SQLite URIs, or ADBC URIs.
+#[allow(dead_code)]
+pub fn extract_any_server_name(conn_str: &str) -> String {
+    if is_postgres_connection_string(conn_str) {
+        #[cfg(feature = "postgres")]
+        {
+            return rust_sql_extractor::connectors::postgres_connector::extract_postgres_server_name(
+                conn_str,
+            );
+        }
+    }
+    if is_mysql_connection_string(conn_str) {
+        #[cfg(feature = "mysql")]
+        {
+            return rust_sql_extractor::connectors::mysql_connector::extract_mysql_server_name(
+                conn_str,
+            );
+        }
+    }
+    if is_sqlite_connection_string(conn_str) {
+        #[cfg(feature = "sqlite")]
+        {
+            return rust_sql_extractor::connectors::sqlite_connector::extract_sqlite_server_name(
+                conn_str,
+            );
+        }
+    }
+    if is_adbc_connection_string(conn_str) || conn_str.contains("://") {
+        #[cfg(feature = "adbc")]
+        {
+            if let Ok(cfg) =
+                rust_sql_extractor::connectors::adbc_connector::parse_adbc_connection_string(
+                    conn_str,
+                    Some("auto"),
+                )
+                && let Some(scheme_pos) = cfg.uri.find("://")
+            {
+                let after = &cfg.uri[scheme_pos + 3..];
+                let authority = after.split(['/', '?']).next().unwrap_or("");
+                let host_port = authority
+                    .rsplit_once('@')
+                    .map(|(_, hp)| hp)
+                    .unwrap_or(authority);
+                let host = host_port.split(':').next().unwrap_or("").trim();
+                if !host.is_empty() {
+                    return host.to_string();
+                }
+            }
+        }
+    }
+    #[cfg(feature = "mssql")]
+    {
+        rust_sql_extractor::connectors::tiberius_connector::extract_server_name(conn_str)
+    }
+    #[cfg(not(feature = "mssql"))]
+    {
+        "localhost".to_string()
     }
 }
 
@@ -211,6 +457,66 @@ mod tests {
             ),
             ConnectorKind::Tiberius
         );
+
+        let expected_auto_pg = if cfg!(feature = "postgres") {
+            ConnectorKind::Postgres
+        } else {
+            ConnectorKind::Tiberius
+        };
+        assert_eq!(
+            resolve_connector_kind(
+                "postgresql://user:pw@localhost:5432/analytics",
+                ConnectorKind::Auto
+            ),
+            expected_auto_pg
+        );
+        assert_eq!(
+            resolve_connector_kind(
+                "host=localhost port=5432 dbname=analytics user=pg",
+                ConnectorKind::Auto
+            ),
+            expected_auto_pg
+        );
+        assert_eq!(
+            resolve_connector_kind("postgres://localhost/db", ConnectorKind::Postgres),
+            ConnectorKind::Postgres
+        );
+
+        let expected_auto_mysql = if cfg!(feature = "mysql") {
+            ConnectorKind::Mysql
+        } else {
+            ConnectorKind::Tiberius
+        };
+        assert_eq!(
+            resolve_connector_kind("mysql://root:pw@localhost:3306/app", ConnectorKind::Auto),
+            expected_auto_mysql
+        );
+        assert_eq!(
+            resolve_connector_kind("mariadb://root:pw@localhost:3306/app", ConnectorKind::Auto),
+            expected_auto_mysql
+        );
+        assert_eq!(
+            resolve_connector_kind("mysql://localhost/db", ConnectorKind::Mysql),
+            ConnectorKind::Mysql
+        );
+
+        let expected_auto_sqlite = if cfg!(feature = "sqlite") {
+            ConnectorKind::Sqlite
+        } else {
+            ConnectorKind::Tiberius
+        };
+        assert_eq!(
+            resolve_connector_kind("sqlite:///tmp/app.db", ConnectorKind::Auto),
+            expected_auto_sqlite
+        );
+        assert_eq!(
+            resolve_connector_kind("sqlite::memory:", ConnectorKind::Auto),
+            expected_auto_sqlite
+        );
+        assert_eq!(
+            resolve_connector_kind("./local.db", ConnectorKind::Sqlite),
+            ConnectorKind::Sqlite
+        );
     }
 
     #[test]
@@ -235,6 +541,36 @@ mod tests {
             )
             .unwrap();
             assert!(!conn.supports_arrow_stream());
+        }
+
+        #[cfg(feature = "postgres")]
+        {
+            let conn = create_connector(
+                "postgresql://postgres:pw@localhost:5432/app",
+                ConnectorKind::Auto,
+                None,
+            )
+            .unwrap();
+            assert_eq!(conn.dialect().name(), "postgres");
+            assert_eq!(conn.dialect().default_schema(), "public");
+        }
+
+        #[cfg(feature = "mysql")]
+        {
+            let conn = create_connector(
+                "mysql://root:pw@localhost:3306/app",
+                ConnectorKind::Auto,
+                None,
+            )
+            .unwrap();
+            assert_eq!(conn.dialect().name(), "mysql");
+        }
+
+        #[cfg(feature = "sqlite")]
+        {
+            let conn = create_connector("sqlite::memory:", ConnectorKind::Auto, None).unwrap();
+            assert_eq!(conn.dialect().name(), "sqlite");
+            assert_eq!(conn.dialect().default_schema(), "main");
         }
     }
 }

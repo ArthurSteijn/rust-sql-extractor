@@ -3,7 +3,7 @@
 # Stage 1: Build headless Rust binary (no Web UI / React / Node.js)
 FROM rust:1-bookworm AS builder
 
-ARG CARGO_FEATURES="mssql,delta"
+ARG CARGO_FEATURES="mssql,postgres,mysql,sqlite,delta"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
@@ -47,7 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /build/target/release/sql-extractor /usr/local/bin/sql-extractor
 
 LABEL org.opencontainers.image.title="sql-extractor" \
-      org.opencontainers.image.description="Headless Rust SQL Server to Delta Lake/Parquet/CSV/JSONL extractor" \
+      org.opencontainers.image.description="Headless Rust SQL (MSSQL/PostgreSQL/MySQL/SQLite) to Delta Lake/Parquet/CSV/JSONL extractor" \
       org.opencontainers.image.source="https://github.com/ArthurSteijn/rust-sql-extractor" \
       org.opencontainers.image.licenses="MIT"
 

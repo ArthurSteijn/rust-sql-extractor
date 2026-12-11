@@ -39,14 +39,26 @@ async fn async_main() -> Result<()> {
 
     let cli = Cli::parse();
 
-    // Validate connection string is available (except for ui command which can work without it)
-    let connection = cli.connection.clone();
+    // Validate connection string is available (except for ui/tables commands which can work without it)
+    let env_non_empty = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let connection = cli
+        .connection
+        .clone()
+        .or_else(|| env_non_empty("POSTGRES_CONN"))
+        .or_else(|| env_non_empty("MYSQL_CONN"))
+        .or_else(|| env_non_empty("SQLITE_CONN"))
+        .or_else(|| env_non_empty("DATABASE_URL"));
 
     match cli.command {
         Commands::Metadata { format } => {
             let conn = connection.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Connection string required. Set MSSQL_CONN environment variable or use --connection"
+                    "Connection string required. Set MSSQL_CONN, POSTGRES_CONN, MYSQL_CONN, SQLITE_CONN, or DATABASE_URL environment variable or use --connection"
                 )
             })?;
             commands::metadata::run(
@@ -61,7 +73,7 @@ async fn async_main() -> Result<()> {
         Commands::Advise { filter } => {
             let conn = connection.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Connection string required. Set MSSQL_CONN environment variable or use --connection"
+                    "Connection string required. Set MSSQL_CONN, POSTGRES_CONN, MYSQL_CONN, SQLITE_CONN, or DATABASE_URL environment variable or use --connection"
                 )
             })?;
             commands::advise::run(
@@ -86,7 +98,7 @@ async fn async_main() -> Result<()> {
         } => {
             let conn = connection.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Connection string required. Set MSSQL_CONN environment variable or use --connection"
+                    "Connection string required. Set MSSQL_CONN, POSTGRES_CONN, MYSQL_CONN, SQLITE_CONN, or DATABASE_URL environment variable or use --connection"
                 )
             })?;
             commands::extract::run(

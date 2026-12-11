@@ -11,6 +11,16 @@ This document explains the three data extraction strategies supported by rust-sq
 | **Watermark** | Sequential data | ⭐⭐ Good | Low | Minimal | Tables with ModifiedDate/UpdatedDate |
 | **Full Extract** | Initial load / resets | ⭐ Slow | Very Low | High | First run or state resets |
 
+### Database Compatibility
+
+| Strategy | SQL Server (MSSQL) | PostgreSQL | MySQL / MariaDB | SQLite |
+|----------|--------------------|------------|-----------------|--------|
+| **CDC** (`Cdc`) | Yes | — | — | — |
+| **Change Tracking** (`ChangeTracking`) | Yes | — | — | — |
+| **Watermark** (`Watermark`) | Yes | Yes | Yes | Yes |
+| **Full Extract** (`FullExtract`) | Yes | Yes | Yes | Yes |
+| **Full + Row-Hash Merge** (`use_hashing`) | Yes *(with PK)* | Yes *(with PK)* | Yes *(with PK)* | Yes *(with PK)* |
+
 ---
 
 ## 1. Change Data Capture (CDC)

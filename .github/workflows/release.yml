@@ -36,7 +36,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release --bin sql-extractor --features mssql,delta,ui,adbc
+        run: cargo build --release --bin sql-extractor --all-features
 
       - name: Package release archive (Linux)
         if: matrix.os == 'ubuntu-latest'

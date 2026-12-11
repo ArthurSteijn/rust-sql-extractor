@@ -1,5 +1,4 @@
 use crate::connectors::Connector;
-use crate::connectors::mssql_dialect::escape_sql_string_inner;
 use crate::metadata_extractor::MetadataExtractor;
 use anyhow::Result;
 use futures::StreamExt;
@@ -54,8 +53,7 @@ impl<'a> ExtractionAdvisor<'a> {
         let mut advices = Vec::new();
 
         // 1. Get all tables
-        // Query INFORMATION_SCHEMA.TABLES
-        let table_query = "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'";
+        let table_query = self.connector.dialect().build_list_base_tables_query();
         let mut stream = self
             .connector
             .query_batches("list_tables", table_query, 1000);
@@ -65,12 +63,12 @@ impl<'a> ExtractionAdvisor<'a> {
             let batch = batch_res?;
             for row in batch.rows {
                 let schema = row
-                    .get("TABLE_SCHEMA")
+                    .get_ignore_ascii_case("TABLE_SCHEMA")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
                 let table = row
-                    .get("TABLE_NAME")
+                    .get_ignore_ascii_case("TABLE_NAME")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
@@ -122,39 +120,37 @@ impl<'a> ExtractionAdvisor<'a> {
     }
 
     async fn check_cdc(&self, schema: &str, table: &str) -> Result<Option<TableExtractionAdvice>> {
-        // First check if CDC schema exists
-        let shim_query = "SELECT TOP 1 1 FROM sys.schemas WHERE name = 'cdc'";
-        let mut stream = self
-            .connector
-            .query_batches("check_cdc_schema", shim_query, 1);
-        let mut has_cdc_schema = false;
-        if let Some(res) = stream.next().await
-            && res.is_ok()
-        {
-            has_cdc_schema = true;
-        }
-
-        if !has_cdc_schema {
+        let dialect = self.connector.dialect();
+        if !dialect.supports_cdc() {
             return Ok(None);
         }
 
-        let schema_lit = escape_sql_string_inner(schema)?;
-        let table_lit = escape_sql_string_inner(table)?;
-        let query = format!(
-            "SELECT ct.capture_instance 
-             FROM cdc.change_tables ct 
-             JOIN sys.tables t ON ct.source_object_id = t.object_id 
-             JOIN sys.schemas s ON t.schema_id = s.schema_id 
-             WHERE s.name = '{}' AND t.name = '{}'",
-            schema_lit, table_lit
-        );
+        if let Some(shim_query) = dialect.build_check_cdc_schema_query() {
+            let mut stream = self
+                .connector
+                .query_batches("check_cdc_schema", shim_query, 1);
+            let mut has_cdc_schema = false;
+            if let Some(res) = stream.next().await
+                && res.is_ok()
+            {
+                has_cdc_schema = true;
+            }
+
+            if !has_cdc_schema {
+                return Ok(None);
+            }
+        }
+
+        let Some(query) = dialect.build_check_cdc_table_query(schema, table)? else {
+            return Ok(None);
+        };
 
         let mut stream = self.connector.query_batches("check_cdc", &query, 1);
         if let Some(batch_res) = stream.next().await {
             let batch = batch_res?;
             if let Some(row) = batch.rows.first() {
                 let capture_instance = row
-                    .get("capture_instance")
+                    .get_ignore_ascii_case("capture_instance")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
@@ -178,23 +174,20 @@ impl<'a> ExtractionAdvisor<'a> {
         schema: &str,
         table: &str,
     ) -> Result<Option<TableExtractionAdvice>> {
-        let schema_lit = escape_sql_string_inner(schema)?;
-        let table_lit = escape_sql_string_inner(table)?;
-        let query = format!(
-            "SELECT ctt.min_valid_version 
-             FROM sys.change_tracking_tables ctt 
-             JOIN sys.tables t ON ctt.object_id = t.object_id 
-             JOIN sys.schemas s ON t.schema_id = s.schema_id 
-             WHERE s.name = '{}' AND t.name = '{}'",
-            schema_lit, table_lit
-        );
+        let dialect = self.connector.dialect();
+        if !dialect.supports_change_tracking() {
+            return Ok(None);
+        }
+        let Some(query) = dialect.build_check_ct_table_query(schema, table)? else {
+            return Ok(None);
+        };
 
         let mut stream = self.connector.query_batches("check_ct", &query, 1);
         if let Some(batch_res) = stream.next().await {
             let batch = batch_res?;
             if let Some(row) = batch.rows.first() {
                 let min_valid_version = row
-                    .get("min_valid_version")
+                    .get_ignore_ascii_case("min_valid_version")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
                 return Ok(Some(TableExtractionAdvice {
@@ -217,16 +210,8 @@ impl<'a> ExtractionAdvisor<'a> {
         schema: &str,
         table: &str,
     ) -> Result<Option<TableExtractionAdvice>> {
-        let schema_lit = escape_sql_string_inner(schema)?;
-        let table_lit = escape_sql_string_inner(table)?;
-        // Query columns for Identity or common DateTime watermark patterns
-        let query = format!(
-            "SELECT COLUMN_NAME, DATA_TYPE, COLUMNPROPERTY(OBJECT_ID(TABLE_SCHEMA + '.' + TABLE_NAME), COLUMN_NAME, 'IsIdentity') AS IS_IDENTITY
-             FROM INFORMATION_SCHEMA.COLUMNS 
-             WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}'
-             ORDER BY IS_IDENTITY DESC",
-            schema_lit, table_lit
-        );
+        let dialect = self.connector.dialect();
+        let query = dialect.build_table_columns_query(schema, table)?;
 
         let mut stream = self.connector.query_batches("check_watermark", &query, 100);
         let mut best_column = None;
@@ -236,27 +221,23 @@ impl<'a> ExtractionAdvisor<'a> {
             let batch = batch_res?;
             for row in batch.rows {
                 let col_name = row
-                    .get("COLUMN_NAME")
+                    .get_ignore_ascii_case("COLUMN_NAME")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
                 let data_type = row
-                    .get("DATA_TYPE")
+                    .get_ignore_ascii_case("DATA_TYPE")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let is_identity = row.get("IS_IDENTITY").and_then(|v| v.as_i64()).unwrap_or(0);
+                let is_identity = row
+                    .get_ignore_ascii_case("IS_IDENTITY")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
 
                 if is_identity == 1 {
                     // Ignored for now as per user request (dateTime only)
-                    // best_column = Some(col_name);
-                    // best_type = Some(WatermarkType::Identity);
-                    // break;
-                } else if best_column.is_none()
-                    && (data_type == "datetime"
-                        || data_type == "datetime2"
-                        || data_type == "datetimeoffset")
-                {
+                } else if best_column.is_none() && dialect.is_datetime_data_type(&data_type) {
                     let col_lower = col_name.to_lowercase();
                     if col_lower.contains("modified")
                         || col_lower.contains("updated")
@@ -266,12 +247,6 @@ impl<'a> ExtractionAdvisor<'a> {
                         best_column = Some(col_name);
                         best_type = Some(WatermarkType::DateTime);
                     }
-                } else if best_column.is_none()
-                    && (data_type == "rowversion" || data_type == "timestamp")
-                {
-                    // Ignored for now as per user request (dateTime only)
-                    // best_column = Some(col_name);
-                    // best_type = Some(WatermarkType::RowVersion);
                 }
             }
         }
@@ -307,27 +282,144 @@ impl<'a> ExtractionAdvisor<'a> {
     }
 
     async fn get_primary_keys(&self, schema: &str, table: &str) -> Result<Vec<String>> {
-        let schema_lit = escape_sql_string_inner(schema)?;
-        let table_lit = escape_sql_string_inner(table)?;
-        let query = format!(
-            "SELECT COLUMN_NAME 
-             FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE 
-             WHERE OBJECTPROPERTY(OBJECT_ID(CONSTRAINT_SCHEMA + '.' + CONSTRAINT_NAME), 'IsPrimaryKey') = 1
-             AND TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}'
-             ORDER BY ORDINAL_POSITION",
-            schema_lit, table_lit
-        );
+        let query = self
+            .connector
+            .dialect()
+            .build_table_primary_keys_query(schema, table)?;
 
         let mut pks = Vec::new();
         let mut stream = self.connector.query_batches("get_pks", &query, 100);
         while let Some(batch_res) = stream.next().await {
             let batch = batch_res?;
             for row in batch.rows {
-                if let Some(col) = row.get("COLUMN_NAME").and_then(|v| v.as_str()) {
+                if let Some(col) = row
+                    .get_ignore_ascii_case("COLUMN_NAME")
+                    .and_then(|v| v.as_str())
+                {
                     pks.push(col.to_string());
                 }
             }
         }
         Ok(pks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connectors::SqlDialect;
+    use crate::connectors::postgres_dialect::POSTGRES_DIALECT;
+    use crate::types::{CellValue, ExtractedBatch, ExtractionMetadata, TableSchema, TypedRow};
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use futures::stream::{self, BoxStream};
+    use std::sync::Arc;
+
+    struct MockPostgresConnector;
+
+    fn make_batch(table: &str, cols: &[&str], rows: Vec<Vec<CellValue>>) -> ExtractedBatch {
+        let cols_arc: Arc<[String]> =
+            Arc::from(cols.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let typed_rows = rows
+            .into_iter()
+            .map(|vals| TypedRow::new(cols_arc.clone(), vals))
+            .collect();
+        ExtractedBatch::new(
+            table,
+            typed_rows,
+            ExtractionMetadata {
+                source: "mock-pg".to_string(),
+                started_at: Utc::now(),
+                finished_at: None,
+                batch_id: "b1".to_string(),
+            },
+        )
+    }
+
+    #[async_trait]
+    impl Connector for MockPostgresConnector {
+        fn dialect(&self) -> &dyn SqlDialect {
+            &POSTGRES_DIALECT
+        }
+
+        async fn discover_schema(&self, table: &str) -> Result<TableSchema> {
+            Ok(TableSchema {
+                name: table.to_string(),
+                columns: Vec::new(),
+            })
+        }
+
+        fn extract_table_batches(
+            &self,
+            _table: &str,
+            _batch_size: usize,
+        ) -> BoxStream<'static, Result<ExtractedBatch>> {
+            stream::empty().boxed()
+        }
+
+        fn query_batches(
+            &self,
+            table_name: &str,
+            _query: &str,
+            _batch_size: usize,
+        ) -> BoxStream<'static, Result<ExtractedBatch>> {
+            let batch = match table_name {
+                "list_tables" => make_batch(
+                    "list_tables",
+                    &["table_schema", "table_name"],
+                    vec![vec![
+                        CellValue::Str("public".to_string()),
+                        CellValue::Str("orders".to_string()),
+                    ]],
+                ),
+                "get_columns" | "check_watermark" => make_batch(
+                    table_name,
+                    &["column_name", "data_type", "is_nullable", "is_identity"],
+                    vec![
+                        vec![
+                            CellValue::Str("id".to_string()),
+                            CellValue::Str("bigint".to_string()),
+                            CellValue::Str("NO".to_string()),
+                            CellValue::Int64(1),
+                        ],
+                        vec![
+                            CellValue::Str("updated_at".to_string()),
+                            CellValue::Str("timestamp with time zone".to_string()),
+                            CellValue::Str("NO".to_string()),
+                            CellValue::Int64(0),
+                        ],
+                    ],
+                ),
+                "get_pks" => make_batch(
+                    "get_pks",
+                    &["column_name"],
+                    vec![vec![CellValue::Str("id".to_string())]],
+                ),
+                "check_cdc" | "check_cdc_schema" | "check_ct" => {
+                    panic!("CDC/CT queries must not run for PostgresDialect");
+                }
+                _ => make_batch(table_name, &[], Vec::new()),
+            };
+            stream::once(async move { Ok(batch) }).boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_advisor_postgres_skips_cdc_ct_and_detects_watermark() {
+        let conn = MockPostgresConnector;
+        let advisor = ExtractionAdvisor::new(&conn);
+        let advices = advisor.advise_all_tables().await.unwrap();
+        assert_eq!(advices.len(), 1);
+        let advice = &advices[0];
+        assert_eq!(advice.schema, "public");
+        assert_eq!(advice.table, "orders");
+        assert_eq!(advice.primary_key_columns, vec!["id".to_string()]);
+        assert_eq!(
+            advice.strategy,
+            ExtractionStrategy::Watermark {
+                column: "updated_at".to_string(),
+                watermark_type: WatermarkType::DateTime,
+            }
+        );
     }
 }

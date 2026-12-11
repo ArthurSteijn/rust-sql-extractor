@@ -85,6 +85,12 @@ pub async fn update_entry(
         request.priority
     );
 
+    let active_connector = {
+        let conn_guard = state.connection.read().await;
+        conn_guard
+            .as_deref()
+            .and_then(|c| state.build_connector(c).ok())
+    };
     let mut catalog = state.catalog.write().await;
 
     // Validation: use_hashing requires primary key columns
@@ -108,10 +114,14 @@ pub async fn update_entry(
             .find(&schema, &table)
             .filter(|e| !e.columns.is_empty())
             .map(|e| e.columns.iter().map(|c| c.name.clone()).collect());
+        let dialect: &dyn rust_sql_extractor::connectors::SqlDialect = active_connector
+            .as_deref()
+            .map(|c| c.dialect())
+            .unwrap_or(&rust_sql_extractor::connectors::MSSQL_DIALECT);
         if let Err(e) = rust_sql_extractor::filter::compile_custom_filter(
             filter,
             allowed_cols.as_deref(),
-            &rust_sql_extractor::connectors::MSSQL_DIALECT,
+            dialect,
         ) {
             return (
                 StatusCode::BAD_REQUEST,
@@ -548,10 +558,21 @@ async fn preview_source(
         }
     };
 
-    let quoted_table = match rust_sql_extractor::connectors::quote_table_identifier(&format!(
-        "{}.{}",
-        schema, table
-    )) {
+    let connector = match state.build_connector(&connection) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Connector configuration error: {}", e)
+                })),
+            )
+                .into_response();
+        }
+    };
+    let dialect = connector.dialect();
+
+    let quoted_table = match dialect.quote_table(&schema, &table) {
         Ok(q) => q,
         Err(e) => {
             return preview_error(
@@ -570,12 +591,8 @@ async fn preview_source(
                     .map(|e| e.columns.iter().map(|c| c.name.clone()).collect())
                     .unwrap_or_default()
             };
-            match rust_sql_extractor::filter::compile_custom_filter(
-                f,
-                Some(&allowed),
-                &rust_sql_extractor::connectors::MSSQL_DIALECT,
-            ) {
-                Ok(w) => format!(" {}", w),
+            match rust_sql_extractor::filter::compile_custom_filter(f, Some(&allowed), dialect) {
+                Ok(w) => Some(w),
                 Err(e) => {
                     return preview_error(
                         StatusCode::BAD_REQUEST,
@@ -584,33 +601,24 @@ async fn preview_source(
                 }
             }
         }
-        None => String::new(),
+        None => None,
     };
 
-    let query = format!(
-        "SELECT TOP {} * FROM {}{}",
-        limit, quoted_table, where_clause
-    );
-
-    let server =
-        rust_sql_extractor::connectors::tiberius_connector::extract_server_name(&connection);
-    let database =
-        rust_sql_extractor::connectors::tiberius_connector::extract_database_name(&connection)
-            .unwrap_or_else(|| "?".to_string());
-    let source_ref = format!("{}.{}.{}", server, database, quoted_table);
-
-    let connector = match state.build_connector(&connection) {
-        Ok(c) => c,
+    let query = match dialect.build_preview_query(&schema, &table, where_clause.as_deref(), limit) {
+        Ok(q) => q,
         Err(e) => {
-            return (
+            return preview_error(
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("Connector configuration error: {}", e)
-                })),
-            )
-                .into_response();
+                format!("Invalid preview query: {}", e),
+            );
         }
     };
+
+    let server = crate::connector_factory::extract_any_server_name(&connection);
+    let database = crate::connector_factory::extract_any_database_name(&connection)
+        .unwrap_or_else(|| "?".to_string());
+    let source_ref = format!("{}.{}.{}", server, database, quoted_table);
+
     let mut stream = connector.query_batches(&quoted_table, &query, limit);
 
     let mut all_rows: Vec<serde_json::Value> = Vec::new();

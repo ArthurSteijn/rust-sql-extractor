@@ -75,6 +75,32 @@ impl Writer for MetadataCollector {
     }
 }
 
+fn obj_str<'a>(
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    for key in keys {
+        if let Some(val) = obj.get(*key).and_then(|v| v.as_str()) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn obj_boolish(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> bool {
+    for key in keys {
+        if let Some(val) = obj.get(*key) {
+            if let Some(b) = val.as_bool() {
+                return b;
+            }
+            if let Some(n) = val.as_i64() {
+                return n != 0;
+            }
+        }
+    }
+    false
+}
+
 /// GET /api/metadata/tables - List all tables
 pub async fn list_tables(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let connection = {
@@ -123,8 +149,9 @@ pub async fn list_tables(State(state): State<Arc<AppState>>) -> impl IntoRespons
         .iter()
         .filter_map(|row| {
             let obj = row.as_object()?;
-            let schema = obj.get("schema_name")?.as_str()?.to_string();
-            let table = obj.get("table_name")?.as_str()?.to_string();
+            let schema =
+                obj_str(obj, &["TABLE_SCHEMA", "table_schema", "schema_name"])?.to_string();
+            let table = obj_str(obj, &["TABLE_NAME", "table_name"])?.to_string();
             Some(TableInfo {
                 full_name: format!("{}.{}", schema, table),
                 schema,
@@ -183,17 +210,25 @@ pub async fn get_table_details(
         .extract_change_tracking_status(&mut collector)
         .await;
 
+    let matches_table = |row: &serde_json::Value, schema_keys: &[&str], table_keys: &[&str]| {
+        row.as_object()
+            .map(|o| {
+                obj_str(o, schema_keys) == Some(schema.as_str())
+                    && obj_str(o, table_keys) == Some(table.as_str())
+            })
+            .unwrap_or(false)
+    };
+
     // Filter for the specific table
     let columns: Vec<_> = collector
         .get_rows("column")
         .into_iter()
         .filter(|row| {
-            row.as_object()
-                .map(|o| {
-                    o.get("schema_name").and_then(|v| v.as_str()) == Some(&schema)
-                        && o.get("table_name").and_then(|v| v.as_str()) == Some(&table)
-                })
-                .unwrap_or(false)
+            matches_table(
+                row,
+                &["TABLE_SCHEMA", "table_schema", "schema_name"],
+                &["TABLE_NAME", "table_name"],
+            )
         })
         .collect();
 
@@ -201,12 +236,11 @@ pub async fn get_table_details(
         .get_rows("primary_key")
         .into_iter()
         .filter(|row| {
-            row.as_object()
-                .map(|o| {
-                    o.get("schema_name").and_then(|v| v.as_str()) == Some(&schema)
-                        && o.get("table_name").and_then(|v| v.as_str()) == Some(&table)
-                })
-                .unwrap_or(false)
+            matches_table(
+                row,
+                &["TABLE_SCHEMA", "table_schema", "schema_name"],
+                &["TABLE_NAME", "table_name"],
+            )
         })
         .collect();
 
@@ -214,12 +248,16 @@ pub async fn get_table_details(
         .get_rows("foreign_key")
         .into_iter()
         .filter(|row| {
-            row.as_object()
-                .map(|o| {
-                    o.get("schema_name").and_then(|v| v.as_str()) == Some(&schema)
-                        && o.get("table_name").and_then(|v| v.as_str()) == Some(&table)
-                })
-                .unwrap_or(false)
+            matches_table(
+                row,
+                &[
+                    "PARENT_SCHEMA",
+                    "parent_schema",
+                    "TABLE_SCHEMA",
+                    "schema_name",
+                ],
+                &["PARENT_TABLE", "parent_table", "TABLE_NAME", "table_name"],
+            )
         })
         .collect();
 
@@ -227,23 +265,24 @@ pub async fn get_table_details(
         .get_rows("index")
         .into_iter()
         .filter(|row| {
-            row.as_object()
-                .map(|o| {
-                    o.get("schema_name").and_then(|v| v.as_str()) == Some(&schema)
-                        && o.get("table_name").and_then(|v| v.as_str()) == Some(&table)
-                })
-                .unwrap_or(false)
+            matches_table(
+                row,
+                &["TABLE_SCHEMA", "table_schema", "schema_name"],
+                &["TABLE_NAME", "table_name"],
+            )
         })
         .collect();
 
     let cdc_enabled = collector.get_rows("cdc").iter().any(|row| {
         row.as_object()
             .map(|o| {
-                o.get("schema_name").and_then(|v| v.as_str()) == Some(&schema)
-                    && o.get("table_name").and_then(|v| v.as_str()) == Some(&table)
-                    && o.get("is_cdc_enabled")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
+                obj_str(o, &["TABLE_SCHEMA", "table_schema", "schema_name"])
+                    == Some(schema.as_str())
+                    && obj_str(o, &["TABLE_NAME", "table_name"]) == Some(table.as_str())
+                    && obj_boolish(
+                        o,
+                        &["TABLE_CDC_ENABLED", "table_cdc_enabled", "is_cdc_enabled"],
+                    )
             })
             .unwrap_or(false)
     });
@@ -251,11 +290,10 @@ pub async fn get_table_details(
     let change_tracking_enabled = collector.get_rows("change_tracking").iter().any(|row| {
         row.as_object()
             .map(|o| {
-                o.get("schema_name").and_then(|v| v.as_str()) == Some(&schema)
-                    && o.get("table_name").and_then(|v| v.as_str()) == Some(&table)
-                    && o.get("is_tracked")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
+                obj_str(o, &["TABLE_SCHEMA", "table_schema", "schema_name"])
+                    == Some(schema.as_str())
+                    && obj_str(o, &["TABLE_NAME", "table_name"]) == Some(table.as_str())
+                    && obj_boolish(o, &["TABLE_CT_ENABLED", "table_ct_enabled", "is_tracked"])
             })
             .unwrap_or(false)
     });

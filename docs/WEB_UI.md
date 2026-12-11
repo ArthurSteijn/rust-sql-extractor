@@ -4,12 +4,12 @@ The `sql-extractor start` command launches a web-based interface for managing th
 
 ## Prerequisites
 
-Build with the `ui` feature enabled:
+Build with `--all-features` (or pick specific database features alongside `delta,ui,adbc`):
 
 ```powershell
-cargo build --locked --features mssql,delta,ui
-# or install globally (`ui` includes ADBC runtime switching support)
-cargo install --path . --locked --features mssql,delta,ui,adbc
+cargo build --locked --all-features
+# or choose a single backend + Web UI:
+cargo install --path . --locked --features postgres,delta,ui,adbc
 ```
 
 ## Quick Start
@@ -31,7 +31,7 @@ Navigate to `http://localhost:8080` (or your custom port).
 
 ### Connection & Topology Management
 - **Source Connection** — Set, test, or clear the database connection string in the **Topology** view
-- **Connector Backend** — Switch at runtime between **Auto** (Tiberius for standard MSSQL strings, ADBC for `adbc://`), **Tiberius** (pure-Rust MSSQL, no external driver required), and **ADBC** (Apache Arrow streaming; requires a locally installed ADBC driver such as `dbc install mssql` or a `.dll`/`.so` path in **ADBC Driver**)
+- **Connector Backend** — Switch at runtime between **Auto** (detects `postgres://`/`dbname=`, `mysql://`/`mariadb://`, `sqlite:`, `adbc://`, otherwise Tiberius), **Tiberius** (MSSQL), **PostgreSQL**, **MySQL / MariaDB**, **SQLite**, and **ADBC** (Apache Arrow streaming; requires a locally installed ADBC driver such as `dbc install mssql` or a `.dll`/`.so` path in **ADBC Driver**)
 - **Test Connection** — Validate credentials and latency before saving
 - **Connection Status** — Visual indicator in header (green = connected, red = disconnected)
 - **Start Extraction** — One-click metadata extraction from connected database
@@ -48,7 +48,7 @@ Navigate to `http://localhost:8080` (or your custom port).
   - Adjust priority (higher = extracted first)
   - Set custom SQL filter (WHERE clause)
 - **Metadata display** — Primary keys, recommendation summary, timestamps
-- **Data Preview** — Toggle between Source (SQL Server) and Target (extracted Delta table), inspect the `[source]`/`[target]` reference and executed query, and filter rows server-side with AST-validated WHERE predicates
+- **Data Preview** — Toggle between Source database and Target (extracted Delta table), inspect the `[source]`/`[target]` reference and executed query, and filter rows server-side with AST-validated WHERE predicates
 - **Extractions Tab** — View per-table run history (status, strategy, row counts, duration, and SQL query)
 - **Run Options** — Configure `batch_size`, `concurrency`, `force_full`, `track_deletes`, and `auto_reseed_on_gap` before triggering a run from the header
 
@@ -109,8 +109,8 @@ Invoke-RestMethod http://localhost:8080/api/catalog/refresh -Method Post
 |--------|---------|-------------|
 | `--port`, `-p` | `8080` | Server port |
 | `--no-open` | `false` | Don't open browser automatically |
-| `--connection` | `$MSSQL_CONN` | Database connection string |
-| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `adbc`) |
+| `--connection` | `$MSSQL_CONN` / `$POSTGRES_CONN` / `$MYSQL_CONN` / `$SQLITE_CONN` / `$DATABASE_URL` | Database connection string |
+| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `adbc`) |
 | `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
 | `--catalog-dir` | `./catalog` | Catalog storage directory |
 
@@ -125,8 +125,8 @@ Invoke-RestMethod http://localhost:8080/api/catalog/refresh -Method Post
 ├──────────────────────┴──────────────────────────────┤
 │                     Axum Server                      │
 ├─────────────────────────────────────────────────────┤
-│              Catalog        TiberiusConnector        │
-│              ScheduleStore  Cron Scheduler            │
+│    Catalog & ScheduleStore   Multi-DB Connector        │
+│    (Tiberius / Postgres / MySQL / SQLite / ADBC)     │
 └─────────────────────────────────────────────────────┘
 ```
 

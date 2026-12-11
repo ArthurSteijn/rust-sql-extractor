@@ -1,11 +1,27 @@
+use crate::connectors::mssql_dialect::MSSQL_DIALECT;
 use crate::extraction_advisor::WatermarkType;
 use anyhow::Result;
 
 /// Database-specific SQL dialect abstraction for identifier quoting,
-/// literal escaping, and strategy query generation.
+/// literal escaping, metadata discovery, and strategy query generation.
 pub trait SqlDialect: Send + Sync {
-    /// Human-readable dialect name (e.g. `"mssql"`).
+    /// Human-readable dialect name (e.g. `"mssql"`, `"postgres"`).
     fn name(&self) -> &'static str;
+
+    /// Default schema name when none is specified (e.g. `"dbo"` for MSSQL, `"public"` for Postgres).
+    fn default_schema(&self) -> &'static str {
+        "dbo"
+    }
+
+    /// Whether this engine supports SQL Server-style Change Data Capture (`cdc.change_tables`).
+    fn supports_cdc(&self) -> bool {
+        false
+    }
+
+    /// Whether this engine supports SQL Server-style Change Tracking (`CHANGETABLE`).
+    fn supports_change_tracking(&self) -> bool {
+        false
+    }
 
     /// Safely quote a single SQL identifier segment (schema, table, or column).
     fn quote_identifier(&self, segment: &str) -> Result<String>;
@@ -13,10 +29,30 @@ pub trait SqlDialect: Send + Sync {
     /// Safely quote a qualified table identifier (`schema.table` or `table`).
     fn quote_table(&self, schema: &str, table: &str) -> Result<String>;
 
+    /// Safely quote a raw table identifier string (1..=3 dot-separated parts).
+    fn quote_table_identifier(&self, table: &str) -> Result<String> {
+        let trimmed = table.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Table identifier cannot be empty");
+        }
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        if parts.len() > 3 {
+            anyhow::bail!(
+                "Table identifier must have between 1 and 3 dot-separated parts, found {}",
+                parts.len()
+            );
+        }
+        let mut quoted = Vec::with_capacity(parts.len());
+        for part in parts {
+            quoted.push(self.quote_identifier(part)?);
+        }
+        Ok(quoted.join("."))
+    }
+
     /// Escape a string literal (returns `'...'` including surrounding single quotes).
     fn escape_string_literal(&self, value: &str) -> Result<String>;
 
-    /// Format a boolean literal for this SQL dialect (e.g. `"1"`/`"0"` for T-SQL).
+    /// Format a boolean literal for this SQL dialect (e.g. `"1"`/`"0"` for T-SQL, `"TRUE"`/`"FALSE"` for Postgres).
     fn format_bool_literal(&self, value: bool) -> &'static str;
 
     /// Format and validate a persisted watermark value as a safe SQL literal.
@@ -26,6 +62,11 @@ pub trait SqlDialect: Send + Sync {
         last_value: &serde_json::Value,
     ) -> Result<String>;
 
+    /// Lightweight connectivity check query.
+    fn build_ping_query(&self) -> &'static str {
+        "SELECT 1"
+    }
+
     /// Build a `SELECT * FROM <table> [WHERE ...]` query.
     fn build_select_all_query(
         &self,
@@ -33,6 +74,42 @@ pub trait SqlDialect: Send + Sync {
         table: &str,
         where_clause: Option<&str>,
     ) -> Result<String>;
+
+    /// Build a bounded preview query (e.g. `SELECT TOP N` or `SELECT * ... LIMIT N`).
+    fn build_preview_query(
+        &self,
+        schema: &str,
+        table: &str,
+        where_clause: Option<&str>,
+        limit: usize,
+    ) -> Result<String> {
+        let quoted_table = self.quote_table(schema, table)?;
+        match where_clause {
+            Some(clause) if !clause.trim().is_empty() => Ok(format!(
+                "SELECT * FROM {} {} LIMIT {}",
+                quoted_table,
+                clause.trim(),
+                limit
+            )),
+            _ => Ok(format!("SELECT * FROM {} LIMIT {}", quoted_table, limit)),
+        }
+    }
+
+    /// Return whether a column `DATA_TYPE` name represents a date/timestamp type suitable for datetime watermarks.
+    fn is_datetime_data_type(&self, data_type: &str) -> bool {
+        matches!(
+            data_type.trim().to_ascii_lowercase().as_str(),
+            "datetime"
+                | "datetime2"
+                | "datetimeoffset"
+                | "smalldatetime"
+                | "date"
+                | "timestamp"
+                | "timestamp without time zone"
+                | "timestamp with time zone"
+                | "timestamptz"
+        )
+    }
 
     /// Build a `SELECT MAX(<col>) AS max_val FROM <table>` query.
     fn build_max_watermark_query(&self, schema: &str, table: &str, column: &str) -> Result<String>;
@@ -79,4 +156,78 @@ pub trait SqlDialect: Send + Sync {
         to_version: i64,
         track_deletes: bool,
     ) -> Result<String>;
+
+    // ── Metadata & Advisor Queries ──────────────────────────────────────
+
+    fn build_database_metadata_query(&self) -> &'static str {
+        MSSQL_DIALECT.build_database_metadata_query()
+    }
+
+    fn build_table_metadata_query(&self) -> &'static str {
+        MSSQL_DIALECT.build_table_metadata_query()
+    }
+
+    fn build_column_metadata_query(&self) -> &'static str {
+        MSSQL_DIALECT.build_column_metadata_query()
+    }
+
+    fn build_primary_keys_metadata_query(&self) -> &'static str {
+        MSSQL_DIALECT.build_primary_keys_metadata_query()
+    }
+
+    fn build_foreign_keys_metadata_query(&self) -> &'static str {
+        MSSQL_DIALECT.build_foreign_keys_metadata_query()
+    }
+
+    fn build_indexes_metadata_query(&self) -> &'static str {
+        MSSQL_DIALECT.build_indexes_metadata_query()
+    }
+
+    fn build_cdc_status_query(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn build_change_tracking_status_query(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn build_table_columns_query(&self, schema: &str, table: &str) -> Result<String> {
+        MSSQL_DIALECT.build_table_columns_query(schema, table)
+    }
+
+    fn build_table_row_counts_query(&self) -> &'static str {
+        MSSQL_DIALECT.build_table_row_counts_query()
+    }
+
+    fn build_single_table_row_count_query(&self, schema: &str, table: &str) -> Result<String> {
+        MSSQL_DIALECT.build_single_table_row_count_query(schema, table)
+    }
+
+    fn build_detect_watermark_columns_query(&self, schema: &str, table: &str) -> Result<String> {
+        MSSQL_DIALECT.build_detect_watermark_columns_query(schema, table)
+    }
+
+    fn build_detect_all_watermark_columns_query(&self) -> &'static str {
+        MSSQL_DIALECT.build_detect_all_watermark_columns_query()
+    }
+
+    fn build_list_base_tables_query(&self) -> &'static str {
+        MSSQL_DIALECT.build_list_base_tables_query()
+    }
+
+    fn build_table_primary_keys_query(&self, schema: &str, table: &str) -> Result<String> {
+        MSSQL_DIALECT.build_table_primary_keys_query(schema, table)
+    }
+
+    fn build_check_cdc_schema_query(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn build_check_cdc_table_query(&self, _schema: &str, _table: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn build_check_ct_table_query(&self, _schema: &str, _table: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }

@@ -16,12 +16,20 @@ pub struct AppSettings {
     pub has_service_principal: bool,
     /// The configured use_fabric_endpoint value (if any)
     pub use_fabric_endpoint: bool,
-    /// Active connector backend ("auto", "tiberius", "adbc")
+    /// Active connector backend ("auto", "tiberius", "postgres", "mysql", "sqlite", "adbc")
     pub connector_kind: String,
     /// Optional explicit ADBC driver name or shared library path
     pub adbc_driver: Option<String>,
     /// Whether the binary was compiled with the `adbc` feature
     pub adbc_available: bool,
+    /// Whether the binary was compiled with the `postgres` feature
+    pub postgres_available: bool,
+    /// Whether the binary was compiled with the `mysql` feature
+    pub mysql_available: bool,
+    /// Whether the binary was compiled with the `sqlite` feature
+    pub sqlite_available: bool,
+    /// Whether the binary was compiled with the `mssql` feature
+    pub mssql_available: bool,
 }
 
 /// Request to update settings
@@ -39,7 +47,7 @@ pub struct UpdateSettingsRequest {
 
     pub use_fabric_endpoint: Option<bool>,
 
-    /// Optional connector backend override ("auto", "tiberius", "adbc")
+    /// Optional connector backend override ("auto", "tiberius", "postgres", "mysql", "sqlite", "adbc")
     pub connector_kind: Option<String>,
     /// Optional explicit ADBC driver name or shared library path
     pub adbc_driver: Option<String>,
@@ -96,6 +104,10 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoRespon
             connector_kind,
             adbc_driver,
             adbc_available: cfg!(feature = "adbc"),
+            postgres_available: cfg!(feature = "postgres"),
+            mysql_available: cfg!(feature = "mysql"),
+            sqlite_available: cfg!(feature = "sqlite"),
+            mssql_available: cfg!(feature = "mssql"),
         }),
     )
 }
@@ -114,7 +126,7 @@ pub async fn set_settings(
                     Json(UpdateSettingsResponse {
                         success: false,
                         message: format!(
-                            "Invalid connector_kind '{}'. Expected 'auto', 'tiberius', or 'adbc'.",
+                            "Invalid connector_kind '{}'. Expected 'auto', 'tiberius', 'postgres', 'mysql', 'sqlite', or 'adbc'.",
                             raw
                         ),
                     }),

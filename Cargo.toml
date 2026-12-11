@@ -1,8 +1,8 @@
 [package]
 name = "rust_sql_extractor"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "High-performance Rust library, CLI, and Web UI for extracting SQL Server data to Delta Lake, Parquet, CSV, and JSON."
+description = "High-performance Rust library, CLI, and Web UI for extracting SQL Server, PostgreSQL, MySQL/MariaDB, and SQLite data to Delta Lake, Parquet, CSV, and JSON."
 license = "MIT"
 repository = "https://github.com/ArthurSteijn/rust-sql-extractor"
 readme = "README.md"
@@ -32,10 +32,22 @@ arrow-schema = { version = "59", optional = true }
 arrow-json = { version = "59", optional = true }
 sha2 = { version = "0.11", optional = true }
 hex = { version = "0.4.3", optional = true }
+tokio-postgres = { version = "0.7", optional = true, features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+tokio-postgres-rustls = { version = "0.13", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = { version = "0.8", optional = true }
+mysql_async = { version = "0.37", optional = true, default-features = false, features = ["default-rustls-ring"] }
+rusqlite = { version = "0.43", optional = true, features = ["bundled"] }
 
 [features]
 # Enable MSSQL support (optional). This pulls in the `tiberius` crate.
 mssql = ["tiberius", "dep:tokio-util"]
+# Enable PostgreSQL support (optional). Pure-Rust driver via `tokio-postgres` + `rustls`.
+postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:rustls-native-certs", "dep:uuid", "rust_decimal/db-tokio-postgres"]
+# Enable MySQL / MariaDB support (optional). Pure-Rust async driver via `mysql_async`.
+mysql = ["dep:mysql_async", "dep:rustls"]
+# Enable SQLite support (optional). Self-contained bundled SQLite via `rusqlite`.
+sqlite = ["dep:rusqlite"]
 # Enable ADBC support (optional). Loads Arrow Database Connectivity drivers dynamically.
 adbc = ["dep:adbc_core", "dep:adbc_driver_manager", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-json"]
 # Enable Delta Lake support (optional). Writes Parquet files compatible with Delta Lake.

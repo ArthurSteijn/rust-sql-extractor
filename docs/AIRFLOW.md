@@ -1,6 +1,6 @@
 # Headless Containers & Airflow Integration
 
-`rust-sql-extractor` can be built as a small, headless container without the Web UI, React bundle, or built-in scheduler (`--no-default-features --features mssql,delta`) so external orchestrators such as Apache Airflow control scheduling, retries, concurrency, and secrets.
+`rust-sql-extractor` can be built as a small, headless container without the Web UI, React bundle, or built-in scheduler (`--no-default-features --features mssql,postgres,mysql,sqlite,delta` by default) so external orchestrators such as Apache Airflow control scheduling, retries, concurrency, and secrets.
 
 ---
 
@@ -9,11 +9,14 @@
 The repository includes a multi-stage [`Dockerfile`](../Dockerfile) (`rust:1-bookworm` builder → `debian:bookworm-slim` runtime) and [`.dockerignore`](../.dockerignore):
 
 ```bash
-# Default headless build (MSSQL Tiberius + Delta Lake / ADLS / OneLake)
+# Default headless build (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite + Delta Lake / ADLS / OneLake)
 docker build -t sql-extractor:headless .
 
+# Build a slimmer single-database image (e.g. MSSQL Tiberius only)
+docker build --build-arg CARGO_FEATURES="mssql,delta" -t sql-extractor:headless .
+
 # Optional: include ADBC driver manager support
-docker build --build-arg CARGO_FEATURES="mssql,delta,adbc" -t sql-extractor:headless .
+docker build --build-arg CARGO_FEATURES="mssql,postgres,mysql,sqlite,delta,adbc" -t sql-extractor:headless .
 ```
 
 The runtime image runs as non-root user `extractor` (`uid 10001`) with `ENTRYPOINT ["sql-extractor"]`.

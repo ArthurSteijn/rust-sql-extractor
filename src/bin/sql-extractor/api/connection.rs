@@ -1,13 +1,23 @@
 //! Connection management API endpoints.
 
-use crate::connector_factory::{
-    ConnectorKind, create_connector, extract_any_database_name, mask_any_connection_string,
-};
+use crate::connector_factory::{extract_any_database_name, mask_any_connection_string};
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use super::router::AppState;
+
+async fn ping_connector(
+    connector: &dyn rust_sql_extractor::connectors::Connector,
+) -> anyhow::Result<()> {
+    let query = connector.dialect().build_ping_query();
+    let mut stream = connector.query_batches("ping", query, 1);
+    if let Some(batch_res) = stream.next().await {
+        batch_res?;
+    }
+    Ok(())
+}
 
 /// Response for connection status
 #[derive(Serialize)]
@@ -103,8 +113,8 @@ pub async fn set_connection(
         }
     };
 
-    // Try a simple query to test connectivity
-    match connector.discover_schema("sys.tables").await {
+    // Try a lightweight query to test connectivity across MSSQL / PostgreSQL / ADBC
+    match ping_connector(connector.as_ref()).await {
         Ok(_) => {
             let database = extract_any_database_name(&conn_str);
 
@@ -150,7 +160,10 @@ pub async fn set_connection(
 }
 
 /// POST /api/connection/test - Test connection without saving
-pub async fn test_connection(Json(request): Json<SetConnectionRequest>) -> impl IntoResponse {
+pub async fn test_connection(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SetConnectionRequest>,
+) -> impl IntoResponse {
     let conn_str = request.connection_string.trim().to_string();
 
     if conn_str.is_empty() {
@@ -164,7 +177,7 @@ pub async fn test_connection(Json(request): Json<SetConnectionRequest>) -> impl 
         );
     }
 
-    let connector = match create_connector(&conn_str, ConnectorKind::Auto, None) {
+    let connector = match state.build_connector(&conn_str) {
         Ok(c) => c,
         Err(e) => {
             return (
@@ -178,7 +191,7 @@ pub async fn test_connection(Json(request): Json<SetConnectionRequest>) -> impl 
         }
     };
 
-    match connector.discover_schema("sys.tables").await {
+    match ping_connector(connector.as_ref()).await {
         Ok(_) => {
             let database = extract_any_database_name(&conn_str);
             (

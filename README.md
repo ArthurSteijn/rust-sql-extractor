@@ -1,6 +1,6 @@
 # rust-sql-extractor
 
-A Rust library and CLI tool for extracting structured data from SQL databases (MSSQL) to Delta Lake, Parquet, CSV, and JSON formats.
+A Rust library, CLI, and Web UI for extracting structured data from relational databases (**SQL Server**, **PostgreSQL**, **MySQL / MariaDB**, and **SQLite**) to Delta Lake, Parquet, CSV, and JSON formats.
 
 ## Features
 
@@ -13,16 +13,16 @@ A Rust library and CLI tool for extracting structured data from SQL databases (M
 ## Installation
 
 ### Prerequisites
-- Rust 1.85+ (Edition 2024; install via [rustup](https://rustup.rs/))
-- Access to a SQL Server database (or Docker for headless container runs)
+- Rust 1.89+ (Edition 2024; install via [rustup](https://rustup.rs/))
+- Access to a supported database (**SQL Server / Azure SQL**, **PostgreSQL**, **MySQL / MariaDB**, or **SQLite** — or use Docker for headless container runs)
 
 ### Pre-Built Binaries & Headless Container
 
 Download pre-built binaries from [GitHub Releases](https://github.com/ArthurSteijn/rust-sql-extractor/releases), or pull the headless container image (compiled without the Web UI for Apache Airflow / Kubernetes pipelines):
 
 ```bash
-docker pull ghcr.io/arthursteijn/sql-extractor:0.2.0
-docker run --rm ghcr.io/arthursteijn/sql-extractor:0.2.0 --help
+docker pull ghcr.io/arthursteijn/sql-extractor:0.3.0
+docker run --rm ghcr.io/arthursteijn/sql-extractor:0.3.0 --help
 ```
 
 See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADLS Gen2 / OneLake container deployment guides.
@@ -34,8 +34,11 @@ See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADL
 git clone https://github.com/ArthurSteijn/rust-sql-extractor.git
 cd rust-sql-extractor
 
-# Install with all features (includes MSSQL, Delta, Web UI, and ADBC runtime switching)
-cargo install --path . --locked --features mssql,delta,ui,adbc
+# Install with all features (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite, Delta, Web UI, and ADBC)
+cargo install --path . --locked --all-features
+
+# Or install with only specific database connectors (e.g. PostgreSQL + Delta + Web UI)
+cargo install --path . --locked --features postgres,delta,ui,adbc
 ```
 
 The binary `sql-extractor` will be installed to `~/.cargo/bin/` (should be in your PATH).
@@ -43,18 +46,22 @@ The binary `sql-extractor` will be installed to `~/.cargo/bin/` (should be in yo
 ### Build Without Installing
 
 ```powershell
-cargo build --release --features mssql,delta,ui,adbc
+cargo build --release --all-features
 # Binary at: ./target/release/sql-extractor.exe
 ```
 
-### Choosing a Connector (Tiberius vs. ADBC)
+### Choosing a Connector (Native Drivers vs. ADBC)
 
-`sql-extractor` supports two database connector backends and lets you switch at runtime (CLI flags, environment variables, or the Web UI **Topology** view):
+`sql-extractor` compiles native drivers behind Cargo feature flags alongside dynamic Apache Arrow ADBC support, and lets you switch backends at runtime (CLI flags, environment variables, or the Web UI **Topology** view):
 
-| Backend | How it works | External driver needed? | When to use |
-|---------|--------------|-------------------------|-------------|
-| **Tiberius** *(default for standard MSSQL)* | Pure-Rust TDS client compiled into the binary | **No** — works out of the box | Standard SQL Server / Azure SQL extractions (`Server=...` or `Driver={ODBC Driver ...}`) |
-| **ADBC** *(included in `ui`, or `--features adbc`)* | Loads an Apache Arrow ADBC driver dynamically at runtime for zero-JSON Arrow streaming | **Yes** — install once on the host machine | High-throughput Arrow→Delta streaming, or non-MSSQL databases (PostgreSQL, Snowflake, DuckDB, Flight SQL) |
+| Backend (`--connector`) | Feature Flag | Driver / Protocol | External driver needed? | Connection formats / When to use |
+|-------------------------|--------------|-------------------|-------------------------|----------------------------------|
+| **Auto** (`auto`, default) | — | Auto-detects from URI/string | Depends on target | Picks `adbc` (`adbc://...` or `driver=...`), `postgres` (`postgres://`, `postgresql://`, `dbname=...`), `mysql` (`mysql://`, `mariadb://`), `sqlite` (`sqlite://`, `sqlite:`), else `tiberius` |
+| **Tiberius** (`tiberius`) | `mssql` | Pure-Rust TDS (`tiberius`) | **No** | SQL Server / Azure SQL (`Server=...` or `Driver={ODBC Driver ...}`) |
+| **PostgreSQL** (`postgres`) | `postgres` | Pure-Rust `tokio-postgres` + `rustls` | **No** | PostgreSQL (`postgres://...`, `postgresql://...`, or libpq key-value `host=... dbname=...`) |
+| **MySQL / MariaDB** (`mysql`) | `mysql` | Pure-Rust `mysql_async` + `rustls` | **No** | MySQL / MariaDB (`mysql://...`, `mariadb://...`) |
+| **SQLite** (`sqlite`) | `sqlite` | Bundled SQLite (`rusqlite`) | **No** — embedded C library compiled in | Local/embedded SQLite (`sqlite:///path/to/db.sqlite`, `sqlite:./local.db`, `sqlite::memory:`) |
+| **ADBC** (`adbc`) | `adbc` *(also in `ui`)* | Dynamic Apache Arrow ADBC driver | **Yes** — install once on host | Zero-JSON Arrow→Delta streaming, or extra databases (Snowflake, DuckDB, Flight SQL) |
 
 #### Installing an ADBC Driver (only needed if using the ADBC backend)
 
@@ -80,13 +87,23 @@ sql-extractor extract --connection "adbc://mssql?uri=sqlserver%3A%2F%2Fuser%3Apa
 
 ## Configuration
 
-Set your connection string via environment variable:
+Set your connection string via `--connection`, a database-specific environment variable (`MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `SQLITE_CONN`, or `DATABASE_URL`), or a `.env` file (copy from `.env.example`):
 
 ```powershell
+# SQL Server / Azure SQL
 $env:MSSQL_CONN = "Server=tcp:your-server.database.windows.net,1433;Database=yourdb;User ID=user;Password=pass;TrustServerCertificate=False;Connection Timeout=30;"
+
+# PostgreSQL
+$env:POSTGRES_CONN = "postgres://user:pass@localhost:5432/mydb"
+
+# MySQL / MariaDB
+$env:MYSQL_CONN = "mysql://user:pass@localhost:3306/mydb"
+
+# SQLite (file or :memory:)
+$env:SQLITE_CONN = "sqlite:///path/to/app.sqlite"
 ```
 
-Or use a `.env` file (copy from `.env.example`).
+> With `--connector auto` (the default), the URI scheme automatically selects `postgres`, `mysql`, `sqlite`, `adbc`, or falls back to `tiberius` (MSSQL).
 
 ## CLI Usage
 
@@ -129,8 +146,8 @@ sql-extractor schedule --api --port 8080
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--connection` | `$MSSQL_CONN` | Database connection string |
-| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `adbc`) |
+| `--connection` | `$MSSQL_CONN` / `$POSTGRES_CONN` / `$MYSQL_CONN` / `$SQLITE_CONN` / `$DATABASE_URL` | Database connection string |
+| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `adbc`) |
 | `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
 | `--output`, `-o` | `./output` | Output directory for extracted data |
 | `--catalog-dir` | `./catalog` | Directory for persistent catalog state |
@@ -148,11 +165,20 @@ cargo fmt
 # Lint
 cargo clippy --all-targets --all-features -- -D warnings
 
-# Run unit tests
-cargo test
+# Run unit tests (no database required)
+cargo test --lib --bins --all-features
 
-# Run integration tests (requires MSSQL_CONN)
-cargo test --features mssql,delta -- --nocapture
+# Run SQLite E2E tests (self-contained, no database server required)
+cargo test --test integration_sqlite --features sqlite,delta -- --nocapture
+
+# Run PostgreSQL E2E tests (requires POSTGRES_CONN)
+cargo test --test integration_postgres --features postgres,delta -- --nocapture
+
+# Run MySQL E2E tests (requires MYSQL_CONN)
+cargo test --test integration_mysql --features mysql,delta -- --nocapture
+
+# Run MSSQL integration tests (requires MSSQL_CONN)
+cargo test --test integration_mssql --test integration_metadata --test integration_extraction --features mssql,delta -- --nocapture
 ```
 
 ### Demo Database Seeding

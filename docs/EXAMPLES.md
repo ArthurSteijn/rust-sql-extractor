@@ -85,11 +85,29 @@ sql-extractor extract \
 sql-extractor schedule --api --port 8080 --catalog-dir ./catalog --output ./output
 ```
 
+### 1D. Multi-Database CLI Quickstarts (PostgreSQL, MySQL/MariaDB, SQLite)
+
+With `--connector auto` (the default), the connection string scheme automatically picks the native backend (`postgres://`, `postgresql://`, `dbname=...`, `mysql://`, `mariadb://`, `sqlite://`, `sqlite:`):
+
+```bash
+# PostgreSQL
+sql-extractor metadata --connection "postgres://user:pass@localhost:5432/mydb"
+sql-extractor extract  --connection "$POSTGRES_CONN" --tables "public.customers,public.orders" --format delta
+
+# MySQL / MariaDB
+sql-extractor advise   --connection "mysql://user:pass@localhost:3306/mydb"
+sql-extractor extract  --connection "$MYSQL_CONN" --tables "mydb.customers" --format delta
+
+# SQLite (self-contained local file or :memory:)
+sql-extractor metadata --connection "sqlite:///path/to/app.sqlite"
+sql-extractor extract  --connection "sqlite:///path/to/app.sqlite" --tables "main.customers" --format delta
+```
+
 ---
 
 ## Level 2 — Airflow & Container Usage
 
-The pre-built headless image (`ghcr.io/arthursteijn/sql-extractor:0.2.0`) compiles only `--no-default-features --features mssql,delta` with no Node.js or UI overhead and runs as non-root `uid 10001`.
+The pre-built headless image (`ghcr.io/arthursteijn/sql-extractor:0.3.0`) compiles `--no-default-features --features mssql,postgres,mysql,sqlite,delta` by default with no Node.js or UI overhead and runs as non-root `uid 10001`. To build a slimmer single-DB image or include ADBC, override `CARGO_FEATURES` at build time (e.g. `--build-arg CARGO_FEATURES="mssql,delta"`).
 
 ### 2A. Local One-Shot Docker Container
 
@@ -100,7 +118,7 @@ docker run --rm \
   -e MSSQL_CONN="$MSSQL_CONN" \
   -v "$(pwd)/catalog:/var/lib/sql-extractor/catalog" \
   -v "$(pwd)/output:/var/lib/sql-extractor/output" \
-  ghcr.io/arthursteijn/sql-extractor:0.2.0 \
+  ghcr.io/arthursteijn/sql-extractor:0.3.0 \
   extract --format delta --batch-size 50000 --concurrency 4
 ```
 
@@ -192,7 +210,9 @@ See [Web UI — Catalog Editor](WEB_UI.md) and [Scheduled Extractions](SCHEDULES
 
 ## Level 4 — Rust Library Usage
 
-Add `rust_sql_extractor` to your `Cargo.toml` with the features you need (for example `features = ["mssql", "delta"]`).
+Add `rust_sql_extractor` to your `Cargo.toml` with the features you need (for example `features = ["mssql", "delta"]`, `"postgres"`, `"mysql"`, or `"sqlite"`).
+
+All connectors implement the same `Connector` trait (`TiberiusConnector`, `PostgresConnector`, `MysqlConnector`, `SqliteConnector`, `AdbcConnector`), so `MetadataExtractor`, `ExtractionAdvisor`, `Catalog`, and `DataExtractor` work identically across engines (e.g., swap `TiberiusConnector::from_env()` for `PostgresConnector::from_env()`, `MysqlConnector::from_env()`, or `SqliteConnector::new("sqlite:///app.db")`).
 
 ### 4A. Discover Schema & Stream Batches
 

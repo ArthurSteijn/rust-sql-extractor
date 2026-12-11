@@ -247,6 +247,16 @@ impl TypedRow {
         self.values.get(idx)
     }
 
+    pub fn get_ignore_ascii_case(&self, name: &str) -> Option<&CellValue> {
+        self.get(name).or_else(|| {
+            let idx = self
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(name))?;
+            self.values.get(idx)
+        })
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&str, &CellValue)> {
         self.columns
             .iter()

@@ -2,13 +2,13 @@
 
 ---
 
-**Last Updated**: 2026-02-09  
+**Last Updated**: 2026-12-10  
 **Component Type**: Infrastructure Layer / Database Abstraction  
-**Scope**: Database connectivity and query execution abstraction  
-**Dependencies**: tiberius (MSSQL client), tokio (async runtime)  
+**Scope**: Multi-database connectivity, SQL dialect abstraction, and query streaming  
+**Dependencies**: `tiberius` (MSSQL), `tokio-postgres` + `rustls` (PostgreSQL), `mysql_async` + `rustls` (MySQL/MariaDB), `rusqlite` (SQLite), `adbc_core` / `adbc_driver_manager` (ADBC), `tokio` (async runtime)  
 **Dependents**: MetadataExtractor, ExtractionAdvisor, DataExtractor  
-**Tags**: #connector #database #abstraction #tiberius #mssql #streaming  
-**Agent Keywords**: connector trait, tiberius connector, database abstraction, query batches, streaming results, mock connector, connection management
+**Tags**: #connector #database #abstraction #dialect #tiberius #mssql #postgres #mysql #sqlite #adbc #streaming  
+**Agent Keywords**: connector trait, sql dialect, tiberius connector, postgres connector, mysql connector, sqlite connector, adbc connector, database abstraction, query batches, streaming results, mock connector
 
 ---
 
@@ -19,24 +19,29 @@
 | Aspect | Value |
 |--------|-------|
 | **Primary Function** | Abstract database connectivity to enable multi-database support |
-| **Entry Points** | [src/connectors/mod.rs](src/connectors/mod.rs#L15), [src/connectors/tiberius_connector.rs](src/connectors/tiberius_connector.rs#L22) |
-| **Trait** | `Connector` (async trait with BoxStream support) |
-| **Implementations** | `TiberiusConnector` (MSSQL via tiberius), `MockMssqlConnector` (testing) |
-| **Feature Flags** | `mssql` (enables TiberiusConnector) |
+| **Entry Points** | [src/connectors/mod.rs](src/connectors/mod.rs), [src/connectors/dialect.rs](src/connectors/dialect.rs) |
+| **Traits** | `Connector` (async streaming extraction), `SqlDialect` (dialect-specific SQL generation & quoting) |
+| **Implementations** | `TiberiusConnector` (`mssql`), `PostgresConnector` (`postgres`), `MysqlConnector` (`mysql`), `SqliteConnector` (`sqlite`), `AdbcConnector` (`adbc`), `MockMssqlConnector` (testing) |
+| **Feature Flags** | `mssql`, `postgres`, `mysql`, `sqlite`, `adbc` |
 
 ## Overview
 
 The **Connector** trait provides a database-agnostic abstraction for rust-sql-extractor. All database interactions flow through this trait, allowing the core library to remain independent of specific database drivers.
 
 **Design Goals**:
-- **Portability**: Support multiple databases (MSSQL, PostgreSQL, Oracle) without changing core logic
+- **Portability**: Support multiple databases (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite, ADBC) without changing core logic
+- **Dialect Separation**: Isolate quoting, literal escaping, pagination, and catalog queries in `SqlDialect` (`src/connectors/dialect.rs`)
 - **Test Isolation**: Enable comprehensive testing without database dependencies
 - **Async Streaming**: Efficiently handle large result sets with memory-bounded streaming
 - **Type Safety**: Strongly-typed schema discovery and data extraction
 
 **Current Implementations**:
-- `TiberiusConnector` - Production MSSQL connector using tiberius driver
-- `MockMssqlConnector` - In-memory test double for integration tests
+- `TiberiusConnector` (`mssql`) — Pure-Rust TDS connector for SQL Server / Azure SQL
+- `PostgresConnector` (`postgres`) — Pure-Rust async PostgreSQL connector via `tokio-postgres` + `rustls`
+- `MysqlConnector` (`mysql`) — Pure-Rust async MySQL / MariaDB connector via `mysql_async` + `rustls`
+- `SqliteConnector` (`sqlite`) — Self-contained bundled SQLite connector via `rusqlite`
+- `AdbcConnector` (`adbc`) — Dynamic Apache Arrow ADBC connector with native `RecordBatch` streaming
+- `MockMssqlConnector` — In-memory test double for unit tests
 
 ## Connector Trait
 
@@ -435,28 +440,33 @@ while let Some(batch_result) = stream.next().await {
 }
 ```
 
+## Native & ADBC Connectors
+
+### `SqlDialect` Abstraction
+Each connector exposes `fn dialect(&self) -> &dyn SqlDialect` ([src/connectors/dialect.rs](src/connectors/dialect.rs)), encapsulating:
+- Identifier quoting (`[...]`, `"..."`, or backticks) and string/watermark/boolean literal formatting
+- Metadata catalog queries (databases, tables, columns, primary/foreign keys, indexes, watermark candidates, CDC/Change Tracking)
+- Strategy queries (`SELECT`, bounded previews, incremental watermark clauses)
+
+Implemented dialects: `MssqlDialect` (`mssql_dialect.rs`), `PostgresDialect` (`postgres_dialect.rs`), `MysqlDialect` (`mysql_dialect.rs`), and `SqliteDialect` (`sqlite_dialect.rs`).
+
+### `PostgresConnector` (`postgres` feature)
+- Entry point: `src/connectors/postgres_connector.rs` (`POSTGRES_CONN` or `DATABASE_URL`).
+- Uses `tokio-postgres` + `tokio-postgres-rustls` (`ring` TLS provider) with typed decoding (`NUMERIC`, `UUID`, `BYTEA`, `JSON`/`JSONB`, `TIMESTAMPTZ`, PostgreSQL arrays).
+
+### `MysqlConnector` (`mysql` feature)
+- Entry point: `src/connectors/mysql_connector.rs` (`MYSQL_CONN`).
+- Uses `mysql_async` (`default-rustls-ring`) supporting `mysql://` and `mariadb://` URIs, column-type-aware MySQL text-protocol value conversion, and `INFORMATION_SCHEMA` discovery.
+
+### `SqliteConnector` (`sqlite` feature)
+- Entry point: `src/connectors/sqlite_connector.rs` (`SQLITE_CONN`).
+- Uses bundled `rusqlite` (`sqlite:///path/to/db.sqlite`, `sqlite:./local.db`, `sqlite::memory:`) via `spawn_blocking` + mpsc channel streaming and `sqlite_master` / `pragma_*` discovery.
+
+### `AdbcConnector` (`adbc` feature)
+- Entry point: `src/connectors/adbc_connector.rs` (`ADBC_CONN`, `ADBC_DRIVER`).
+- Loads dynamic ADBC drivers at runtime (`supports_arrow_stream() == true`) for zero-JSON `RecordBatch` streaming and routes dialect queries by backend.
+
 ## Future Connector Implementations
-
-### PostgreSQL Connector
-
-```rust
-#[cfg(feature = "postgres")]
-pub struct PostgresConnector {
-    conn_str: String,
-}
-
-#[cfg(feature = "postgres")]
-#[async_trait]
-impl Connector for PostgresConnector {
-    async fn discover_schema(&self, table: &str) -> Result<TableSchema> {
-        // Query pg_catalog for column metadata
-    }
-    
-    fn query_batches(...) -> BoxStream<'static, Result<ExtractedBatch>> {
-        // Use tokio-postgres for async streaming
-    }
-}
-```
 
 ### Oracle Connector
 
@@ -472,13 +482,17 @@ pub struct OracleConnector {
 ## Dependencies
 
 ### Direct Dependencies
-- **tiberius** v0.12 - MSSQL driver (feature-gated)
-- **tokio** - Async runtime
-- **tokio-util** - Compatibility adapters for tiberius
-- **futures** - Stream combinators
-- **async-trait** - Async trait support
-- **base64** - Binary data encoding
-- **serde_json** - JSON value conversion
+- **tiberius** (`0.13`, `mssql`) — Pure-Rust MSSQL TDS driver
+- **tokio-postgres** (`0.7`) + **tokio-postgres-rustls** (`0.13`, `postgres`) — Pure-Rust PostgreSQL driver
+- **mysql_async** (`0.37`, `mysql`) — Pure-Rust MySQL / MariaDB async driver
+- **rusqlite** (`0.43`, `sqlite`, `bundled`) — Self-contained embedded SQLite driver
+- **adbc_core** / **adbc_driver_manager** (`=0.25.0`, `adbc`) — Dynamic Apache Arrow ADBC drivers
+- **tokio** — Async runtime
+- **tokio-util** (`mssql`) — Compatibility adapters for `tiberius`
+- **futures** — Stream combinators
+- **async-trait** — Async trait support
+- **base64** — Binary data encoding
+- **serde_json** — JSON value conversion
 
 ### Used By
 - **MetadataExtractor** - Schema discovery

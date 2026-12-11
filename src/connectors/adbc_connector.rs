@@ -1,4 +1,8 @@
-use crate::connectors::{Connector, quote_table_identifier};
+use crate::connectors::mssql_dialect::MSSQL_DIALECT;
+use crate::connectors::mysql_dialect::MYSQL_DIALECT;
+use crate::connectors::postgres_dialect::POSTGRES_DIALECT;
+use crate::connectors::sqlite_dialect::SQLITE_DIALECT;
+use crate::connectors::{Connector, SqlDialect};
 use crate::types::{ColumnSchema, ExtractedBatch, ExtractionMetadata, TableSchema};
 use adbc_core::options::{AdbcVersion, OptionDatabase, OptionValue};
 use adbc_core::{Connection, Database, Driver, LOAD_FLAG_DEFAULT, Statement};
@@ -325,6 +329,27 @@ impl AdbcConnector {
 
 #[async_trait]
 impl Connector for AdbcConnector {
+    fn dialect(&self) -> &dyn SqlDialect {
+        let driver_lower = self.config.driver.to_ascii_lowercase();
+        let uri_lower = self.config.uri.trim().to_ascii_lowercase();
+        if driver_lower.contains("postgres")
+            || uri_lower.starts_with("postgres://")
+            || uri_lower.starts_with("postgresql://")
+        {
+            &POSTGRES_DIALECT
+        } else if driver_lower.contains("mysql")
+            || driver_lower.contains("mariadb")
+            || uri_lower.starts_with("mysql://")
+            || uri_lower.starts_with("mariadb://")
+        {
+            &MYSQL_DIALECT
+        } else if driver_lower.contains("sqlite") || uri_lower.starts_with("sqlite:") {
+            &SQLITE_DIALECT
+        } else {
+            &MSSQL_DIALECT
+        }
+    }
+
     async fn discover_schema(&self, table: &str) -> Result<TableSchema> {
         let config = self.config.clone();
         let table_owned = table.to_string();
@@ -407,7 +432,7 @@ impl Connector for AdbcConnector {
         table: &str,
         batch_size: usize,
     ) -> BoxStream<'static, Result<ExtractedBatch>> {
-        match quote_table_identifier(table) {
+        match self.dialect().quote_table_identifier(table) {
             Ok(quoted) => {
                 let query = format!("SELECT * FROM {}", quoted);
                 self.query_batches(table, &query, batch_size)
@@ -615,28 +640,22 @@ fn extract_db_from_uri_or_ado(s: &str) -> Option<String> {
 }
 
 fn parse_qualified_table(input: &str) -> (Option<String>, String) {
+    let strip_ident = |s: &str| {
+        s.trim()
+            .trim_start_matches(['[', '"', '`'])
+            .trim_end_matches([']', '"', '`'])
+            .to_string()
+    };
     let trimmed = input.trim();
     if let Some((schema, table)) = trimmed.split_once('.') {
-        let s = schema
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let t = table
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
+        let s = strip_ident(schema);
+        let t = strip_ident(table);
         if !s.is_empty() {
             return (Some(s), t);
         }
         return (None, t);
     }
-    let t = trimmed
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
-    (None, t)
+    (None, strip_ident(trimmed))
 }
 
 #[cfg(test)]
@@ -759,5 +778,62 @@ mod tests {
             .expect("ADBC supports arrow stream");
         let first_arrow = arrow_stream.next().await.expect("error item");
         assert!(first_arrow.is_err());
+    }
+
+    #[test]
+    fn test_adbc_connector_selects_dialect_by_driver_and_uri() {
+        let pg_conn = AdbcConnector::from_connection_string(
+            "driver=postgresql;uri=postgresql://user:pw@localhost:5432/analytics",
+            None,
+        )
+        .unwrap();
+        assert_eq!(pg_conn.dialect().name(), "postgres");
+        assert_eq!(
+            pg_conn
+                .dialect()
+                .quote_table_identifier("public.orders")
+                .unwrap(),
+            "\"public\".\"orders\""
+        );
+
+        let mssql_conn = AdbcConnector::from_connection_string(
+            "driver=mssql;uri=sqlserver://sa:pw@localhost:1433?database=test",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mssql_conn.dialect().name(), "mssql");
+        assert_eq!(
+            mssql_conn
+                .dialect()
+                .quote_table_identifier("dbo.orders")
+                .unwrap(),
+            "[dbo].[orders]"
+        );
+
+        let mysql_conn = AdbcConnector::from_connection_string(
+            "driver=mysql;uri=mysql://root:pw@localhost:3306/app",
+            None,
+        )
+        .unwrap();
+        assert_eq!(mysql_conn.dialect().name(), "mysql");
+        assert_eq!(
+            mysql_conn
+                .dialect()
+                .quote_table_identifier("app.orders")
+                .unwrap(),
+            "`app`.`orders`"
+        );
+
+        let sqlite_conn =
+            AdbcConnector::from_connection_string("driver=sqlite;uri=sqlite://./local.db", None)
+                .unwrap();
+        assert_eq!(sqlite_conn.dialect().name(), "sqlite");
+        assert_eq!(
+            sqlite_conn
+                .dialect()
+                .quote_table_identifier("main.orders")
+                .unwrap(),
+            "\"main\".\"orders\""
+        );
     }
 }

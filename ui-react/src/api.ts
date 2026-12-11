@@ -156,9 +156,13 @@ export const api = {
         has_bearer_token: boolean;
         has_service_principal: boolean;
         use_fabric_endpoint: boolean;
-        connector_kind: 'auto' | 'tiberius' | 'adbc';
+        connector_kind: 'auto' | 'tiberius' | 'postgres' | 'mysql' | 'sqlite' | 'adbc';
         adbc_driver: string | null;
         adbc_available: boolean;
+        postgres_available?: boolean;
+        mysql_available?: boolean;
+        sqlite_available?: boolean;
+        mssql_available?: boolean;
     }>('/settings'),
 
     setSettings: (
@@ -168,7 +172,7 @@ export const api = {
         client_secret: string | null,
         tenant_id: string | null,
         use_fabric_endpoint: boolean,
-        connector_kind?: 'auto' | 'tiberius' | 'adbc',
+        connector_kind?: 'auto' | 'tiberius' | 'postgres' | 'mysql' | 'sqlite' | 'adbc',
         adbc_driver?: string | null
     ) =>
         request<{ success: boolean; message: string }>('/settings', {
@@ -187,7 +191,7 @@ export const api = {
 
     setConnectorSettings: (
         output_dir: string,
-        connector_kind: 'auto' | 'tiberius' | 'adbc',
+        connector_kind: 'auto' | 'tiberius' | 'postgres' | 'mysql' | 'sqlite' | 'adbc',
         adbc_driver: string
     ) =>
         request<{ success: boolean; message: string }>('/settings', {

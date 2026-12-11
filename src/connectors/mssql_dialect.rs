@@ -316,6 +316,18 @@ impl SqlDialect for MssqlDialect {
         "mssql"
     }
 
+    fn default_schema(&self) -> &'static str {
+        "dbo"
+    }
+
+    fn supports_cdc(&self) -> bool {
+        true
+    }
+
+    fn supports_change_tracking(&self) -> bool {
+        true
+    }
+
     fn quote_identifier(&self, segment: &str) -> Result<String> {
         quote_identifier_segment(segment)
     }
@@ -326,6 +338,10 @@ impl SqlDialect for MssqlDialect {
             quote_identifier_segment(schema)?,
             quote_identifier_segment(table)?
         ))
+    }
+
+    fn quote_table_identifier(&self, table: &str) -> Result<String> {
+        quote_table_identifier(table)
     }
 
     fn escape_string_literal(&self, value: &str) -> Result<String> {
@@ -357,6 +373,32 @@ impl SqlDialect for MssqlDialect {
             }
             _ => Ok(format!("SELECT * FROM {}", quoted_table)),
         }
+    }
+
+    fn build_preview_query(
+        &self,
+        schema: &str,
+        table: &str,
+        where_clause: Option<&str>,
+        limit: usize,
+    ) -> Result<String> {
+        let quoted_table = self.quote_table(schema, table)?;
+        match where_clause {
+            Some(clause) if !clause.trim().is_empty() => Ok(format!(
+                "SELECT TOP {} * FROM {} {}",
+                limit,
+                quoted_table,
+                clause.trim()
+            )),
+            _ => Ok(format!("SELECT TOP {} * FROM {}", limit, quoted_table)),
+        }
+    }
+
+    fn is_datetime_data_type(&self, data_type: &str) -> bool {
+        matches!(
+            data_type.trim().to_ascii_lowercase().as_str(),
+            "datetime" | "datetime2" | "datetimeoffset" | "smalldatetime" | "date"
+        )
     }
 
     fn build_max_watermark_query(&self, schema: &str, table: &str, column: &str) -> Result<String> {
@@ -468,5 +510,326 @@ impl SqlDialect for MssqlDialect {
             from_version,
             to_version
         ))
+    }
+
+    fn build_database_metadata_query(&self) -> &'static str {
+        "SELECT DB_NAME() AS [DatabaseName], SCHEMA_NAME AS [SchemaName] FROM INFORMATION_SCHEMA.SCHEMATA"
+    }
+
+    fn build_table_metadata_query(&self) -> &'static str {
+        r#"
+            SELECT DISTINCT
+                TABLE_SCHEMA,
+                TABLE_NAME,
+                TABLE_TYPE
+            FROM INFORMATION_SCHEMA.TABLES
+            ORDER BY TABLE_SCHEMA, TABLE_NAME
+        "#
+    }
+
+    fn build_column_metadata_query(&self) -> &'static str {
+        r#"
+            SELECT DISTINCT
+                c.TABLE_SCHEMA,
+                c.TABLE_NAME,
+                c.COLUMN_NAME,
+                c.DATA_TYPE,
+                c.IS_NULLABLE,
+                CASE WHEN u.COLUMN_NAME IS NULL THEN 0 ELSE 1 END AS IS_PRIMARY_KEY,
+                COLUMNPROPERTY(OBJECT_ID(c.TABLE_SCHEMA + '.' + c.TABLE_NAME), c.COLUMN_NAME, 'IsIdentity') AS IS_IDENTITY
+            FROM INFORMATION_SCHEMA.COLUMNS c
+            LEFT JOIN INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE u
+                ON c.TABLE_SCHEMA = u.TABLE_SCHEMA
+                AND c.TABLE_NAME = u.TABLE_NAME
+                AND c.COLUMN_NAME = u.COLUMN_NAME
+        "#
+    }
+
+    fn build_primary_keys_metadata_query(&self) -> &'static str {
+        r#"
+            SELECT
+                s.name AS TABLE_SCHEMA,
+                t.name AS TABLE_NAME,
+                kc.name AS CONSTRAINT_NAME,
+                c.name AS COLUMN_NAME,
+                ic.key_ordinal AS KEY_ORDINAL
+            FROM sys.key_constraints kc
+            JOIN sys.tables t ON kc.parent_object_id = t.object_id
+            JOIN sys.schemas s ON t.schema_id = s.schema_id
+            JOIN sys.index_columns ic ON kc.parent_object_id = ic.object_id AND kc.unique_index_id = ic.index_id
+            JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+            WHERE kc.type = 'PK'
+            ORDER BY s.name, t.name, ic.key_ordinal
+        "#
+    }
+
+    fn build_foreign_keys_metadata_query(&self) -> &'static str {
+        r#"
+            SELECT
+                ps.name AS PARENT_SCHEMA,
+                pt.name AS PARENT_TABLE,
+                pc.name AS PARENT_COLUMN,
+                fk.name AS FK_NAME,
+                rs.name AS REFERENCED_SCHEMA,
+                rt.name AS REFERENCED_TABLE,
+                rc.name AS REFERENCED_COLUMN
+            FROM sys.foreign_keys fk
+            JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
+            JOIN sys.tables pt ON fk.parent_object_id = pt.object_id
+            JOIN sys.schemas ps ON pt.schema_id = ps.schema_id
+            JOIN sys.columns pc ON fkc.parent_object_id = pc.object_id AND fkc.parent_column_id = pc.column_id
+            JOIN sys.tables rt ON fk.referenced_object_id = rt.object_id
+            JOIN sys.schemas rs ON rt.schema_id = rs.schema_id
+            JOIN sys.columns rc ON fkc.referenced_object_id = rc.object_id AND fkc.referenced_column_id = rc.column_id
+            ORDER BY ps.name, pt.name, fk.name
+        "#
+    }
+
+    fn build_indexes_metadata_query(&self) -> &'static str {
+        r#"
+            SELECT
+                s.name AS TABLE_SCHEMA,
+                t.name AS TABLE_NAME,
+                i.name AS INDEX_NAME,
+                i.type_desc AS INDEX_TYPE,
+                i.is_unique AS IS_UNIQUE,
+                i.is_primary_key AS IS_PRIMARY_KEY,
+                c.name AS COLUMN_NAME,
+                ic.key_ordinal AS KEY_ORDINAL,
+                ic.is_descending_key AS IS_DESCENDING
+            FROM sys.indexes i
+            JOIN sys.tables t ON i.object_id = t.object_id
+            JOIN sys.schemas s ON t.schema_id = s.schema_id
+            JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+            JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+            WHERE i.name IS NOT NULL
+            ORDER BY s.name, t.name, i.name, ic.key_ordinal
+        "#
+    }
+
+    fn build_cdc_status_query(&self) -> Option<&'static str> {
+        Some(
+            r#"
+            SELECT
+                DB_NAME() AS DATABASE_NAME,
+                d.is_cdc_enabled AS DATABASE_CDC_ENABLED,
+                s.name AS TABLE_SCHEMA,
+                t.name AS TABLE_NAME,
+                t.is_tracked_by_cdc AS TABLE_CDC_ENABLED
+            FROM sys.databases d
+            CROSS JOIN sys.tables t
+            JOIN sys.schemas s ON t.schema_id = s.schema_id
+            WHERE d.name = DB_NAME()
+            ORDER BY s.name, t.name
+        "#,
+        )
+    }
+
+    fn build_change_tracking_status_query(&self) -> Option<&'static str> {
+        Some(
+            r#"
+            SELECT
+                DB_NAME() AS DATABASE_NAME,
+                CASE WHEN ctd.database_id IS NOT NULL THEN 1 ELSE 0 END AS DATABASE_CT_ENABLED,
+                s.name AS TABLE_SCHEMA,
+                t.name AS TABLE_NAME,
+                CASE WHEN ctt.object_id IS NOT NULL THEN 1 ELSE 0 END AS TABLE_CT_ENABLED
+            FROM sys.databases d
+            LEFT JOIN sys.change_tracking_databases ctd ON d.database_id = ctd.database_id
+            CROSS JOIN sys.tables t
+            JOIN sys.schemas s ON t.schema_id = s.schema_id
+            LEFT JOIN sys.change_tracking_tables ctt ON t.object_id = ctt.object_id
+            WHERE d.name = DB_NAME()
+            ORDER BY s.name, t.name
+        "#,
+        )
+    }
+
+    fn build_table_columns_query(&self, schema: &str, table: &str) -> Result<String> {
+        let schema_lit = escape_sql_string_inner(schema)?;
+        let table_lit = escape_sql_string_inner(table)?;
+        Ok(format!(
+            r#"
+            SELECT
+                COLUMN_NAME,
+                DATA_TYPE,
+                IS_NULLABLE,
+                COLUMNPROPERTY(OBJECT_ID(TABLE_SCHEMA + '.' + TABLE_NAME), COLUMN_NAME, 'IsIdentity') AS IS_IDENTITY
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}'
+            ORDER BY ORDINAL_POSITION
+            "#,
+            schema_lit, table_lit
+        ))
+    }
+
+    fn build_table_row_counts_query(&self) -> &'static str {
+        r#"
+            SELECT
+                s.name AS schema_name,
+                t.name AS table_name,
+                SUM(p.rows) AS row_count
+            FROM sys.tables t
+            JOIN sys.schemas s ON t.schema_id = s.schema_id
+            JOIN sys.partitions p ON t.object_id = p.object_id
+            WHERE p.index_id IN (0, 1)
+            GROUP BY s.name, t.name
+        "#
+    }
+
+    fn build_single_table_row_count_query(&self, schema: &str, table: &str) -> Result<String> {
+        let schema_lit = escape_sql_string_inner(schema)?;
+        let table_lit = escape_sql_string_inner(table)?;
+        Ok(format!(
+            r#"
+            SELECT SUM(p.rows) AS row_count
+            FROM sys.tables t
+            JOIN sys.schemas s ON t.schema_id = s.schema_id
+            JOIN sys.partitions p ON t.object_id = p.object_id
+            WHERE p.index_id IN (0, 1)
+              AND s.name = '{}'
+              AND t.name = '{}'
+            "#,
+            schema_lit, table_lit
+        ))
+    }
+
+    fn build_detect_watermark_columns_query(&self, schema: &str, table: &str) -> Result<String> {
+        let quoted_table = self.quote_table(schema, table)?;
+        let escaped_table = escape_sql_string_inner(&quoted_table)?;
+        Ok(format!(
+            r#"
+            SELECT
+                c.name AS column_name,
+                ty.name AS data_type,
+                CASE WHEN ic.column_id IS NOT NULL THEN 1 ELSE 0 END AS is_indexed,
+                CASE
+                    WHEN c.name LIKE '%Modified%' OR c.name LIKE '%modified%' THEN 3
+                    WHEN c.name LIKE '%Updated%' OR c.name LIKE '%updated%' THEN 3
+                    WHEN c.name LIKE '%Changed%' OR c.name LIKE '%changed%' THEN 2
+                    WHEN c.name LIKE '%Timestamp%' OR c.name LIKE '%timestamp%' THEN 2
+                    WHEN c.name LIKE '%Date%' OR c.name LIKE '%date%' THEN 1
+                    WHEN c.name LIKE '%Time%' OR c.name LIKE '%time%' THEN 1
+                    ELSE 0
+                END AS name_score
+            FROM sys.columns c
+            JOIN sys.types ty ON c.user_type_id = ty.user_type_id
+            LEFT JOIN sys.index_columns ic
+                ON c.object_id = ic.object_id
+                AND c.column_id = ic.column_id
+            WHERE c.object_id = OBJECT_ID('{}')
+                AND ty.name IN ('datetime', 'datetime2', 'datetimeoffset', 'smalldatetime', 'date')
+            ORDER BY
+                (CASE WHEN ic.column_id IS NOT NULL THEN 10 ELSE 0 END +
+                 CASE
+                    WHEN c.name LIKE '%Modified%' OR c.name LIKE '%modified%' THEN 3
+                    WHEN c.name LIKE '%Updated%' OR c.name LIKE '%updated%' THEN 3
+                    WHEN c.name LIKE '%Changed%' OR c.name LIKE '%changed%' THEN 2
+                    WHEN c.name LIKE '%Timestamp%' OR c.name LIKE '%timestamp%' THEN 2
+                    WHEN c.name LIKE '%Date%' OR c.name LIKE '%date%' THEN 1
+                    WHEN c.name LIKE '%Time%' OR c.name LIKE '%time%' THEN 1
+                    ELSE 0
+                 END) DESC,
+                c.name
+            "#,
+            escaped_table
+        ))
+    }
+
+    fn build_detect_all_watermark_columns_query(&self) -> &'static str {
+        r#"
+            SELECT
+                schema_name,
+                table_name,
+                column_name,
+                data_type,
+                is_indexed,
+                name_score
+            FROM (
+                SELECT
+                    s.name AS schema_name,
+                    t.name AS table_name,
+                    c.name AS column_name,
+                    ty.name AS data_type,
+                    CASE WHEN ic.column_id IS NOT NULL THEN 1 ELSE 0 END AS is_indexed,
+                    CASE
+                        WHEN c.name LIKE '%Modified%' OR c.name LIKE '%modified%' THEN 3
+                        WHEN c.name LIKE '%Updated%' OR c.name LIKE '%updated%' THEN 3
+                        WHEN c.name LIKE '%Changed%' OR c.name LIKE '%changed%' THEN 2
+                        WHEN c.name LIKE '%Timestamp%' OR c.name LIKE '%timestamp%' THEN 2
+                        WHEN c.name LIKE '%Date%' OR c.name LIKE '%date%' THEN 1
+                        WHEN c.name LIKE '%Time%' OR c.name LIKE '%time%' THEN 1
+                        ELSE 0
+                    END AS name_score,
+                    ROW_NUMBER() OVER (PARTITION BY s.name, t.name ORDER BY
+                        (CASE WHEN ic.column_id IS NOT NULL THEN 10 ELSE 0 END +
+                         CASE
+                            WHEN c.name LIKE '%Modified%' OR c.name LIKE '%modified%' THEN 3
+                            WHEN c.name LIKE '%Updated%' OR c.name LIKE '%updated%' THEN 3
+                            ELSE 0
+                         END) DESC) AS rn
+                FROM sys.tables t
+                JOIN sys.schemas s ON t.schema_id = s.schema_id
+                JOIN sys.columns c ON t.object_id = c.object_id
+                JOIN sys.types ty ON c.user_type_id = ty.user_type_id
+                LEFT JOIN sys.index_columns ic
+                    ON c.object_id = ic.object_id
+                    AND c.column_id = ic.column_id
+                WHERE ty.name IN ('datetime', 'datetime2', 'datetimeoffset', 'smalldatetime', 'date')
+                  AND (c.name LIKE '%Modified%' OR c.name LIKE '%modified%'
+                       OR c.name LIKE '%Updated%' OR c.name LIKE '%updated%'
+                       OR c.name LIKE '%Changed%' OR c.name LIKE '%changed%'
+                       OR c.name LIKE '%Timestamp%' OR c.name LIKE '%timestamp%')
+            ) ranked
+            WHERE rn = 1
+            ORDER BY schema_name, table_name
+        "#
+    }
+
+    fn build_list_base_tables_query(&self) -> &'static str {
+        "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE'"
+    }
+
+    fn build_table_primary_keys_query(&self, schema: &str, table: &str) -> Result<String> {
+        let schema_lit = escape_sql_string_inner(schema)?;
+        let table_lit = escape_sql_string_inner(table)?;
+        Ok(format!(
+            "SELECT COLUMN_NAME \
+             FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE \
+             WHERE OBJECTPROPERTY(OBJECT_ID(CONSTRAINT_SCHEMA + '.' + CONSTRAINT_NAME), 'IsPrimaryKey') = 1 \
+             AND TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}' \
+             ORDER BY ORDINAL_POSITION",
+            schema_lit, table_lit
+        ))
+    }
+
+    fn build_check_cdc_schema_query(&self) -> Option<&'static str> {
+        Some("SELECT TOP 1 1 FROM sys.schemas WHERE name = 'cdc'")
+    }
+
+    fn build_check_cdc_table_query(&self, schema: &str, table: &str) -> Result<Option<String>> {
+        let schema_lit = escape_sql_string_inner(schema)?;
+        let table_lit = escape_sql_string_inner(table)?;
+        Ok(Some(format!(
+            "SELECT ct.capture_instance \
+             FROM cdc.change_tables ct \
+             JOIN sys.tables t ON ct.source_object_id = t.object_id \
+             JOIN sys.schemas s ON t.schema_id = s.schema_id \
+             WHERE s.name = '{}' AND t.name = '{}'",
+            schema_lit, table_lit
+        )))
+    }
+
+    fn build_check_ct_table_query(&self, schema: &str, table: &str) -> Result<Option<String>> {
+        let schema_lit = escape_sql_string_inner(schema)?;
+        let table_lit = escape_sql_string_inner(table)?;
+        Ok(Some(format!(
+            "SELECT ctt.min_valid_version \
+             FROM sys.change_tracking_tables ctt \
+             JOIN sys.tables t ON ctt.object_id = t.object_id \
+             JOIN sys.schemas s ON t.schema_id = s.schema_id \
+             WHERE s.name = '{}' AND t.name = '{}'",
+            schema_lit, table_lit
+        )))
     }
 }

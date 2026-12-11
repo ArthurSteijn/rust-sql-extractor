@@ -75,20 +75,26 @@ pub fn align_arrow_schema_with_delta(fields: &[Field], delta_schema: &StructType
         .collect()
 }
 
-/// Map SQL Server column `DATA_TYPE` names to the corresponding Delta Lake primitive type,
-/// preserving lossless `Decimal(38, 10)` and `Binary` types.
+/// Map SQL column `DATA_TYPE` names (MSSQL, PostgreSQL, MySQL, and SQLite) to the corresponding
+/// Delta Lake primitive type, preserving lossless `Decimal(38, 10)` and `Binary` types.
 pub fn sql_type_to_delta_type(sql_type: &str) -> DeltaDataType {
-    match sql_type.trim().to_ascii_lowercase().as_str() {
-        "tinyint" | "smallint" | "int" | "bigint" => DeltaDataType::Primitive(PrimitiveType::Long),
-        "real" | "float" => DeltaDataType::Primitive(PrimitiveType::Double),
+    let lower = sql_type.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or(&lower).trim();
+    match base {
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "int2" | "int4" | "int8"
+        | "integer" | "serial" | "smallserial" | "bigserial" | "oid" => {
+            DeltaDataType::Primitive(PrimitiveType::Long)
+        }
+        "real" | "float" | "double" | "float4" | "float8" | "double precision" => {
+            DeltaDataType::Primitive(PrimitiveType::Double)
+        }
         "decimal" | "numeric" | "money" | "smallmoney" => DeltaDataType::Primitive(
             PrimitiveType::decimal(DECIMAL_PRECISION, DECIMAL_SCALE as u8)
                 .expect("valid decimal(38, 10)"),
         ),
-        "bit" => DeltaDataType::Primitive(PrimitiveType::Boolean),
-        "binary" | "varbinary" | "image" | "timestamp" | "rowversion" => {
-            DeltaDataType::Primitive(PrimitiveType::Binary)
-        }
+        "bit" | "bool" | "boolean" => DeltaDataType::Primitive(PrimitiveType::Boolean),
+        "binary" | "varbinary" | "image" | "timestamp" | "rowversion" | "bytea" | "blob"
+        | "tinyblob" | "mediumblob" | "longblob" => DeltaDataType::Primitive(PrimitiveType::Binary),
         _ => DeltaDataType::Primitive(PrimitiveType::String),
     }
 }
@@ -286,4 +292,73 @@ pub fn batch_to_recordbatch(batch: &ExtractedBatch) -> Result<RecordBatch> {
     let fields = infer_schema(batch)?;
     let arrow_schema = Arc::new(Schema::new(fields));
     rows_to_record_batch(&batch.rows, arrow_schema)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sql_type_to_delta_type_mssql_and_postgres() {
+        assert_eq!(
+            sql_type_to_delta_type("int4"),
+            DeltaDataType::Primitive(PrimitiveType::Long)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("int8"),
+            DeltaDataType::Primitive(PrimitiveType::Long)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("bigserial"),
+            DeltaDataType::Primitive(PrimitiveType::Long)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("double precision"),
+            DeltaDataType::Primitive(PrimitiveType::Double)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("boolean"),
+            DeltaDataType::Primitive(PrimitiveType::Boolean)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("bool"),
+            DeltaDataType::Primitive(PrimitiveType::Boolean)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("bytea"),
+            DeltaDataType::Primitive(PrimitiveType::Binary)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("numeric"),
+            DeltaDataType::Primitive(
+                PrimitiveType::decimal(DECIMAL_PRECISION, DECIMAL_SCALE as u8).unwrap()
+            )
+        );
+        assert_eq!(
+            sql_type_to_delta_type("timestamp with time zone"),
+            DeltaDataType::Primitive(PrimitiveType::String)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("varchar(50)"),
+            DeltaDataType::Primitive(PrimitiveType::String)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("decimal(18, 4)"),
+            DeltaDataType::Primitive(
+                PrimitiveType::decimal(DECIMAL_PRECISION, DECIMAL_SCALE as u8).unwrap()
+            )
+        );
+        assert_eq!(
+            sql_type_to_delta_type("mediumint"),
+            DeltaDataType::Primitive(PrimitiveType::Long)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("double"),
+            DeltaDataType::Primitive(PrimitiveType::Double)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("blob"),
+            DeltaDataType::Primitive(PrimitiveType::Binary)
+        );
+    }
 }

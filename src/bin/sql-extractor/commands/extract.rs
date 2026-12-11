@@ -498,7 +498,9 @@ async fn extract_table(
             };
             writer.finish().await?;
             if total_rows == 0 {
-                let (schema, tbl) = table.split_once('.').unwrap_or(("dbo", table));
+                let (schema, tbl) = table
+                    .split_once('.')
+                    .unwrap_or((connector.dialect().default_schema(), table));
                 let columns =
                     rust_sql_extractor::metadata_extractor::MetadataExtractor::new(connector)
                         .get_columns(schema, tbl)

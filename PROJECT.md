@@ -2,7 +2,7 @@
 
 Purpose
 -------
-rust-sql-extractor is a Rust library focused on extracting structured data from relational databases. The initial focus is Microsoft SQL Server (MSSQL). Downstream use-cases include data migration, sampling, schema discovery, and exporting data into analysis-friendly formats (Delta, Parquet). Support for additional databases (Oracle, PostgreSQL, MySQL) is planned. The source systems metadata is extracted and stored in Delta Tables where it is enriched to support efficient extraction.    
+rust-sql-extractor is a Rust library, CLI, and Web UI focused on extracting structured data from relational databases (**Microsoft SQL Server**, **PostgreSQL**, **MySQL / MariaDB**, and **SQLite**, plus dynamic **Apache Arrow ADBC** drivers). Downstream use-cases include data migration, sampling, schema discovery, and exporting data into analysis-friendly formats (Delta Lake, Parquet, CSV, JSON Lines). Support for additional databases (such as Oracle) can be added cleanly behind the `Connector` and `SqlDialect` traits.
 
 High-level idea
 ----------------
@@ -31,7 +31,7 @@ Data Extraction
 
 Feature List
 ------------
-- **Secure MSSQL Connectivity**: Async TDS protocol support via `tiberius` with environment-driven configuration and SQL authentication.
+- **Multi-Database Connectivity**: Native async/bundled connectors behind Cargo feature flags — **MSSQL** (`tiberius`, `mssql`), **PostgreSQL** (`tokio-postgres` + `rustls`, `postgres`), **MySQL / MariaDB** (`mysql_async` + `rustls`, `mysql`), and **SQLite** (bundled `rusqlite`, `sqlite`) — plus dynamic **Apache Arrow ADBC** streaming (`adbc`), coordinated via `SqlDialect`.
 - **Schema Discovery & Metadata**: Automatic inspection of tables and columns; extraction of names, types, and nullability.
 - **Enhanced Schema Discovery**: Extraction of primary keys, foreign keys, indexes, CDC status, and Change Tracking status via dedicated `MetadataExtractor` methods.
 - **Reliable Data Extraction**: Streamed, batched extraction (`extract_table_batches`) to minimize memory usage and source system load.
@@ -120,21 +120,26 @@ To Do List
   - [ ] Add GitHub Actions for CI/CD.
     -[ ] CI test: test, build, install, connect to MSSQL, extract metadata, extract data, upsert demo db, extract data, compare rows
 - **Expanded Database Support**
-  - [ ] Implement connectors for Oracle, PostgreSQL, and MySQL.
+  - [x] Implement native PostgreSQL, MySQL/MariaDB, and SQLite connectors + `SqlDialect` abstraction.
+  - [ ] Implement connector for Oracle.
 
 Project conventions and structure
 ---------------------------------
-- **Repository layout**: `Cargo.toml`, `src/` (`catalog.rs`, `connectors/` with `dialect.rs` + `mssql_dialect.rs` + `tiberius_connector.rs`, `data_extractor/` split into `full.rs`/`cdc.rs`/`change_tracking.rs`/`watermark.rs`/`hashing.rs`, `filter.rs`, `metadata_extractor.rs`, `extraction_advisor.rs`, `schedule.rs`, `storage_io.rs`, `types.rs` with `TypedRow`/`CellValue`, `writers/delta_writer/` split into `schema.rs`/`merge.rs`/`checkpoint.rs`, and `src/bin/sql-extractor/` CLI + Axum API), `ui-react/` (React 19 + TypeScript UI compiled to `ui/dist/`), `tests/` (integration tests), `docs/` (documentation), `.env.example` (sample config).
+- **Repository layout**: `Cargo.toml`, `src/` (`catalog.rs`, `connectors/` with `dialect.rs` + `mssql_dialect.rs` + `postgres_dialect.rs` + `mysql_dialect.rs` + `sqlite_dialect.rs` + `tiberius_connector.rs` + `postgres_connector.rs` + `mysql_connector.rs` + `sqlite_connector.rs` + `adbc_connector.rs`, `data_extractor/` split into `full.rs`/`cdc.rs`/`change_tracking.rs`/`watermark.rs`/`hashing.rs`, `filter.rs`, `metadata_extractor.rs`, `extraction_advisor.rs`, `schedule.rs`, `storage_io.rs`, `types.rs` with `TypedRow`/`CellValue`, `writers/delta_writer/` split into `schema.rs`/`merge.rs`/`checkpoint.rs`, and `src/bin/sql-extractor/` CLI + Axum API), `ui-react/` (React 19 + TypeScript UI compiled to `ui/dist/`), `tests/` (integration tests), `docs/` (documentation), `.env.example` (sample config).
 - **Edition**: 2024 (with `rust-toolchain.toml`).
-- **Dependencies**: `tokio` (async runtime), `tiberius` (v0.13, optional via `mssql` feature), `deltalake` (v1.1, optional via `delta` feature), `axum` (v0.8, optional via `ui` feature), `serde_json`, `chrono`, `rust_decimal`, `anyhow`, `async-trait`, `sha2`.
+- **Dependencies**: `tokio` (async runtime), `tiberius` (`0.13`, `mssql`), `tokio-postgres` (`0.7`, `postgres`), `mysql_async` (`0.37`, `mysql`), `rusqlite` (`0.43`, `sqlite`), `adbc_core`/`adbc_driver_manager` (`0.25.0`, `adbc`), `deltalake` (`1.1`, `delta`), `axum` (`0.8`, `ui`), `serde_json`, `chrono`, `rust_decimal`, `anyhow`, `async-trait`, `sha2`.
 - **Security & State**: Web UI / API enforces localhost `Host` header validation (DNS-rebinding protection), per-session `X-Api-Token` / `Bearer` token authentication, AST-validated `custom_filter` predicates, atomic JSON writes under `.catalog.lock`, and Delta-log state checkpoints (`rust_sql_extractor.state`).
 - **Features**:
-  - `mssql` — gates the tiberius connector and MSSQL-related dependencies
-  - `delta` — gates the DeltaWriter and deltalake dependencies
-  - `ui` — gates the web UI, schedule API, and cron scheduler
-- **Secrets**: never commit credentials. Use `.env` for local development (do not commit `.env`, only `.env.example`). Pass credentials via `MSSQL_CONN` environment variable.
-- **Testing**: unit tests for types and mock connector; integration tests for real MSSQL connectivity (requires `MSSQL_CONN` set).
-- **CI**: runs `cargo fmt -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`, feature matrix checks, `cargo test --lib --bins --all-features`, `cargo-deny` advisory checks, `ui-react` `npm audit` + lint + build + `ui/dist` sync check, and MSSQL 2022 service-container integration tests.
+  - `mssql` — gates `TiberiusConnector` and MSSQL TDS dependencies
+  - `postgres` — gates `PostgresConnector` (`tokio-postgres` + `rustls`)
+  - `mysql` — gates `MysqlConnector` (`mysql_async` + `rustls`)
+  - `sqlite` — gates `SqliteConnector` (bundled `rusqlite`)
+  - `adbc` — gates `AdbcConnector` (`adbc_core` / `adbc_driver_manager`)
+  - `delta` — gates `DeltaWriter` and `deltalake` dependencies
+  - `ui` — gates the web UI, schedule API, ADBC runtime switching, and cron scheduler
+- **Secrets**: never commit credentials. Use `.env` for local development (do not commit `.env`, only `.env.example`). Pass credentials via `MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `SQLITE_CONN`, or `DATABASE_URL` environment variables.
+- **Testing**: unit tests for types and mock connector; self-contained SQLite E2E tests (`integration_sqlite.rs`); database integration tests for MSSQL (`MSSQL_CONN`), PostgreSQL (`POSTGRES_CONN`), MySQL (`MYSQL_CONN`), and ADBC (`ADBC_CONN`).
+- **CI**: runs `cargo fmt -- --check`, `cargo clippy --all-targets --all-features -- -D warnings` + per-DB feature clippy, feature matrix checks, `cargo test --lib --bins --all-features`, `cargo-deny` advisory checks, `ui-react` `npm audit` + lint + build + `ui/dist` sync check, and service-container E2E integration tests (`mssql`, `postgres`, `mysql`, `sqlite`).
 
 Development workflow
 -------------------

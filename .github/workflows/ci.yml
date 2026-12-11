@@ -35,11 +35,20 @@ jobs:
         run: |
           cargo clippy --all-targets --all-features -- -D warnings
           cargo clippy --all-targets --no-default-features --features mssql,delta -- -D warnings
+          cargo clippy --all-targets --no-default-features --features postgres,delta -- -D warnings
+          cargo clippy --all-targets --no-default-features --features mysql,delta -- -D warnings
+          cargo clippy --all-targets --no-default-features --features sqlite,delta -- -D warnings
 
       - name: Check feature matrix
         run: |
           cargo check --no-default-features --target-dir /tmp/matrix-target
           cargo check --features mssql --target-dir /tmp/matrix-target
+          cargo check --features postgres --target-dir /tmp/matrix-target
+          cargo check --features postgres,delta --target-dir /tmp/matrix-target
+          cargo check --features mysql --target-dir /tmp/matrix-target
+          cargo check --features mysql,delta --target-dir /tmp/matrix-target
+          cargo check --features sqlite --target-dir /tmp/matrix-target
+          cargo check --features sqlite,delta --target-dir /tmp/matrix-target
           cargo check --features delta --target-dir /tmp/matrix-target
           cargo check --features adbc --target-dir /tmp/matrix-target
           cargo check --features adbc,delta --target-dir /tmp/matrix-target
@@ -128,3 +137,76 @@ jobs:
         env:
           MSSQL_CONN: "server=127.0.0.1,1433;database=TestDb;user=sa;password=Strong!Password123;TrustServerCertificate=true"
         run: cargo test --test integration_mssql --test integration_metadata --test integration_extraction --features mssql,delta -- --nocapture
+
+  integration-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: StrongPgPassword123
+          POSTGRES_DB: testdb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d testdb"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run PostgreSQL + Delta integration tests
+        env:
+          POSTGRES_CONN: "postgresql://postgres:StrongPgPassword123@127.0.0.1:5432/testdb?sslmode=disable"
+        run: cargo test --test integration_postgres --features postgres,delta -- --nocapture
+
+  integration-sqlite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run SQLite + Delta integration tests
+        run: cargo test --test integration_sqlite --features sqlite,delta -- --nocapture
+
+  integration-mysql:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: StrongMySqlPassword123
+          MYSQL_DATABASE: testdb
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h localhost -uroot -pStrongMySqlPassword123"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run MySQL + Delta integration tests
+        env:
+          MYSQL_CONN: "mysql://root:StrongMySqlPassword123@127.0.0.1:3306/testdb?sslmode=disable"
+        run: cargo test --test integration_mysql --features mysql,delta -- --nocapture

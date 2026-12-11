@@ -1,5 +1,5 @@
 site_name: Rust SQL Extractor
-site_description: High-performance data extraction agent for Microsoft SQL Server
+site_description: High-performance data extraction agent for SQL Server, PostgreSQL, MySQL/MariaDB, and SQLite
 site_author: Arthur Steijn
 repo_url: https://github.com/ArthurSteijn/rust-sql-extractor
 repo_name: ArthurSteijn/rust-sql-extractor

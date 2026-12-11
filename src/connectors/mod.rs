@@ -1,11 +1,26 @@
 pub mod dialect;
 pub mod mssql_dialect;
+pub mod mysql_dialect;
+pub mod postgres_dialect;
+pub mod sqlite_dialect;
 
 pub use crate::filter::{compile_datafusion_filter, validate_custom_filter};
 pub use dialect::SqlDialect;
 pub use mssql_dialect::{
     MSSQL_DIALECT, MssqlDialect, build_ct_select_and_join, format_watermark_literal,
     quote_identifier_segment, quote_table_identifier, validate_capture_instance, validate_lsn,
+};
+pub use mysql_dialect::{
+    MYSQL_DIALECT, MysqlDialect, mysql_format_watermark_literal, mysql_quote_identifier_segment,
+    mysql_quote_table_identifier,
+};
+pub use postgres_dialect::{
+    POSTGRES_DIALECT, PostgresDialect, pg_format_watermark_literal, pg_quote_identifier_segment,
+    pg_quote_table_identifier,
+};
+pub use sqlite_dialect::{
+    SQLITE_DIALECT, SqliteDialect, sqlite_format_watermark_literal,
+    sqlite_quote_identifier_segment, sqlite_quote_table_identifier,
 };
 
 use crate::types::{ExtractedBatch, TableSchema};
@@ -71,7 +86,7 @@ pub trait Connector: Send + Sync {
         if !self.supports_arrow_stream() {
             return None;
         }
-        match quote_table_identifier(table) {
+        match self.dialect().quote_table_identifier(table) {
             Ok(quoted) => {
                 let query = format!("SELECT * FROM {}", quoted);
                 self.query_record_batches(table, &query, batch_size)
@@ -173,6 +188,15 @@ pub mod mock {
 
 #[cfg(feature = "mssql")]
 pub mod tiberius_connector;
+
+#[cfg(feature = "postgres")]
+pub mod postgres_connector;
+
+#[cfg(feature = "mysql")]
+pub mod mysql_connector;
+
+#[cfg(feature = "sqlite")]
+pub mod sqlite_connector;
 
 #[cfg(feature = "adbc")]
 pub mod adbc_connector;
