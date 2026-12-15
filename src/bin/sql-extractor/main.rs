@@ -95,6 +95,8 @@ async fn async_main() -> Result<()> {
             auto_reseed_on_gap,
             schedule,
             no_catalog_save,
+            target_file_size_mb,
+            partitions,
         } => {
             let conn = connection.ok_or_else(|| {
                 anyhow::anyhow!(
@@ -114,6 +116,8 @@ async fn async_main() -> Result<()> {
                     track_deletes,
                     auto_reseed_on_gap,
                     save_catalog: !no_catalog_save,
+                    target_file_size_mb,
+                    partitions: partitions as usize,
                 },
                 &format,
                 &cli.output,

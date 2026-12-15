@@ -93,6 +93,14 @@ pub enum Commands {
         /// catalog is mounted read-only, e.g. from a Kubernetes ConfigMap.
         #[arg(long, env = "SQL_EXTRACTOR_NO_CATALOG_SAVE")]
         no_catalog_save: bool,
+
+        /// Target Delta Parquet file size in MB for multi-file rotation (0 disables rotation)
+        #[arg(long, env = "SQL_EXTRACTOR_TARGET_FILE_SIZE_MB")]
+        target_file_size_mb: Option<u64>,
+
+        /// Number of parallel PK range streams per large table (1 disables intra-table partitioning)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32), env = "SQL_EXTRACTOR_PARTITIONS")]
+        partitions: u16,
     },
 
     /// List catalog tables (for orchestrators like Airflow); no DB connection needed
@@ -268,5 +276,31 @@ mod tests {
             !help.contains("Password="),
             "Help must not leak MSSQL password"
         );
+    }
+
+    #[test]
+    fn test_extract_target_file_size_mb_flag() {
+        let cli = Cli::try_parse_from(["sql-extractor", "extract", "--target-file-size-mb", "256"])
+            .unwrap();
+        match cli.command {
+            Commands::Extract {
+                target_file_size_mb,
+                ..
+            } => {
+                assert_eq!(target_file_size_mb, Some(256));
+            }
+            _ => panic!("expected extract"),
+        }
+    }
+
+    #[test]
+    fn test_extract_partitions_flag() {
+        let cli = Cli::try_parse_from(["sql-extractor", "extract", "--partitions", "8"]).unwrap();
+        match cli.command {
+            Commands::Extract { partitions, .. } => assert_eq!(partitions, 8),
+            _ => panic!("expected extract"),
+        }
+        assert!(Cli::try_parse_from(["sql-extractor", "extract", "--partitions", "0"]).is_err());
+        assert!(Cli::try_parse_from(["sql-extractor", "extract", "--partitions", "64"]).is_err());
     }
 }

@@ -29,6 +29,8 @@ pub struct RunOptions {
     /// When false the catalog is treated as read-only and state lives only in
     /// the Delta log.
     pub save_catalog: bool,
+    pub target_file_size_mb: Option<u64>,
+    pub partitions: usize,
 }
 
 /// Result of resolving `--tables` / `--schedule` against the catalog.
@@ -226,6 +228,7 @@ pub async fn run(
             format,
             output_dir,
             &storage_options,
+            run_opts.target_file_size_mb,
         )
         .await
         {
@@ -439,6 +442,7 @@ async fn extract_table(
     format: &str,
     output_dir: &str,
     _storage_options: &HashMap<String, String>,
+    _target_file_size_mb: Option<u64>,
 ) -> Result<usize> {
     let started = std::time::Instant::now();
     let safe_name = table.replace('.', "/");
@@ -476,8 +480,12 @@ async fn extract_table(
                 fs::create_dir_all(&table_dir).await?;
             }
 
+            let target_bytes = _target_file_size_mb
+                .filter(|&mb| mb > 0)
+                .map(|mb| mb.saturating_mul(1024 * 1024));
             let mut writer =
-                DeltaWriter::new_with_storage_options(&table_dir, _storage_options.clone());
+                DeltaWriter::new_with_storage_options(&table_dir, _storage_options.clone())
+                    .with_target_file_size(target_bytes);
             let total_rows = if let Some(mut arrow_stream) =
                 connector.extract_table_record_batches(table, batch_size)
             {
@@ -581,6 +589,8 @@ async fn extract_from_catalog(
             force_full: run_opts.force_full,
             track_deletes: run_opts.track_deletes,
             auto_reseed_on_gap: run_opts.auto_reseed_on_gap,
+            target_file_size_mb: run_opts.target_file_size_mb,
+            partitions: run_opts.partitions.max(1),
         };
 
         let mut results = stream::iter(entries)
@@ -661,6 +671,7 @@ async fn extract_from_catalog(
                 format,
                 output_dir,
                 &storage_options,
+                run_opts.target_file_size_mb,
             )
             .await
             {
@@ -705,6 +716,7 @@ async fn extract_from_catalog(
             format,
             output_dir,
             &storage_options,
+            _run_opts.target_file_size_mb,
         )
         .await?;
         tables_ok += 1;

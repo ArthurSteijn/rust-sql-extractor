@@ -31,8 +31,23 @@ impl<'a> DataExtractor<'a> {
             fs::create_dir_all(&table_path).await?;
         }
 
+        if let Some(result) = self
+            .try_extract_full_partitioned(
+                advice,
+                options,
+                &table_path,
+                Some(&compiled_where),
+                StrategyState::FullExtract { completed: true },
+                total_rows,
+            )
+            .await?
+        {
+            return Ok(result);
+        }
+
         let mut writer =
-            DeltaWriter::new_with_storage_options(&table_path, self.storage_options.clone());
+            DeltaWriter::new_with_storage_options(&table_path, self.storage_options.clone())
+                .with_target_file_size(options.target_file_size_bytes());
 
         let query =
             dialect.build_select_all_query(&advice.schema, &advice.table, Some(&compiled_where))?;
@@ -109,8 +124,23 @@ impl<'a> DataExtractor<'a> {
             ExtractionStrategy::FullExtract => StrategyState::FullExtract { completed: true },
         };
 
+        if let Some(result) = self
+            .try_extract_full_partitioned(
+                advice,
+                options,
+                table_path,
+                None,
+                strategy_state.clone(),
+                total_rows,
+            )
+            .await?
+        {
+            return Ok(result);
+        }
+
         let mut writer =
-            DeltaWriter::new_with_storage_options(table_path, self.storage_options.clone());
+            DeltaWriter::new_with_storage_options(table_path, self.storage_options.clone())
+                .with_target_file_size(options.target_file_size_bytes());
 
         let query = dialect.build_select_all_query(&advice.schema, &advice.table, None)?;
 
@@ -155,6 +185,20 @@ impl<'a> DataExtractor<'a> {
         table_path: &str,
         total_rows: Option<usize>,
     ) -> Result<ExtractionResult> {
+        if let Some(result) = self
+            .try_extract_full_partitioned(
+                advice,
+                options,
+                table_path,
+                None,
+                StrategyState::FullExtract { completed: true },
+                total_rows,
+            )
+            .await?
+        {
+            return Ok(result);
+        }
+
         let query =
             self.connector
                 .dialect()

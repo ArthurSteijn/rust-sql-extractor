@@ -141,6 +141,7 @@ mod onelake_write_tests {
             track_deletes: false,
             concurrency: 1,
             auto_reseed_on_gap: false,
+            ..Default::default()
         };
 
         println!("[Customer] Extracting to: {}", onelake_url);
@@ -182,6 +183,7 @@ mod onelake_write_tests {
             track_deletes: false,
             concurrency: 1,
             auto_reseed_on_gap: false,
+            ..Default::default()
         };
 
         println!("[Address] Extracting to: {}", onelake_url);
@@ -195,6 +197,49 @@ mod onelake_write_tests {
             result.rows_extracted > 0,
             "Should have extracted Address rows"
         );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mssql_arrow_stream_matches_typed_rows() -> Result<()> {
+        use futures::StreamExt;
+        use rust_sql_extractor::connectors::Connector as ConnectorTrait;
+
+        let Some(conn_str) = common::mssql_conn_or_skip() else {
+            return Ok(());
+        };
+
+        let conn = TiberiusConnector::new(conn_str);
+        assert!(conn.supports_arrow_stream());
+
+        let query = "SELECT TOP 25 SalesOrderID, OrderDate, TotalDue FROM SalesLT.SalesOrderHeader ORDER BY SalesOrderID";
+
+        let mut typed_rows_count = 0usize;
+        let mut row_stream = conn.query_batches("SalesLT.SalesOrderHeader", query, 10);
+        while let Some(batch) = row_stream.next().await {
+            typed_rows_count += batch?.rows.len();
+        }
+
+        let mut arrow_rows_count = 0usize;
+        let mut arrow_stream = conn
+            .query_record_batches("SalesLT.SalesOrderHeader", query, 10)
+            .expect("TiberiusConnector must provide Arrow RecordBatch stream");
+        let mut first_schema = None;
+        while let Some(rb) = arrow_stream.next().await {
+            let rb = rb?;
+            if first_schema.is_none() {
+                first_schema = Some(rb.schema());
+            }
+            arrow_rows_count += rb.num_rows();
+        }
+
+        assert_eq!(arrow_rows_count, typed_rows_count);
+        let schema = first_schema.expect("at least one RecordBatch");
+        assert_eq!(schema.fields().len(), 3);
+        assert_eq!(schema.field(0).name(), "SalesOrderID");
+        assert_eq!(schema.field(1).name(), "OrderDate");
+        assert_eq!(schema.field(2).name(), "TotalDue");
 
         Ok(())
     }

@@ -95,6 +95,69 @@ pub trait SqlDialect: Send + Sync {
         }
     }
 
+    /// Build a `SELECT MIN(<pk>) AS min_pk, MAX(<pk>) AS max_pk FROM <table> [WHERE ...]` query.
+    fn build_pk_bounds_query(
+        &self,
+        schema: &str,
+        table: &str,
+        pk_column: &str,
+        where_clause: Option<&str>,
+    ) -> Result<String> {
+        let quoted_table = self.quote_table(schema, table)?;
+        let quoted_pk = self.quote_identifier(pk_column)?;
+        match where_clause {
+            Some(clause) if !clause.trim().is_empty() => Ok(format!(
+                "SELECT MIN({quoted_pk}) AS min_pk, MAX({quoted_pk}) AS max_pk FROM {quoted_table} {}",
+                clause.trim()
+            )),
+            _ => Ok(format!(
+                "SELECT MIN({quoted_pk}) AS min_pk, MAX({quoted_pk}) AS max_pk FROM {quoted_table}"
+            )),
+        }
+    }
+
+    /// Build a non-overlapping range-partitioned `SELECT * FROM <table> WHERE ...` query.
+    #[allow(clippy::too_many_arguments)]
+    fn build_pk_range_query(
+        &self,
+        schema: &str,
+        table: &str,
+        pk_column: &str,
+        lower_inclusive: i64,
+        upper: i64,
+        upper_inclusive: bool,
+        base_where: Option<&str>,
+    ) -> Result<String> {
+        let quoted_table = self.quote_table(schema, table)?;
+        let quoted_pk = self.quote_identifier(pk_column)?;
+        let op = if upper_inclusive { "<=" } else { "<" };
+        let range_pred = format!("{quoted_pk} >= {lower_inclusive} AND {quoted_pk} {op} {upper}");
+
+        let base_predicate = base_where.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let stripped = trimmed
+                .strip_prefix("WHERE")
+                .or_else(|| trimmed.strip_prefix("where"))
+                .unwrap_or(trimmed)
+                .trim();
+            if stripped.is_empty() {
+                None
+            } else {
+                Some(stripped)
+            }
+        });
+
+        match base_predicate {
+            Some(pred) => Ok(format!(
+                "SELECT * FROM {quoted_table} WHERE ({pred}) AND ({range_pred})"
+            )),
+            None => Ok(format!("SELECT * FROM {quoted_table} WHERE {range_pred}")),
+        }
+    }
+
     /// Return whether a column `DATA_TYPE` name represents a date/timestamp type suitable for datetime watermarks.
     fn is_datetime_data_type(&self, data_type: &str) -> bool {
         matches!(
@@ -229,5 +292,70 @@ pub trait SqlDialect: Send + Sync {
 
     fn build_check_ct_table_query(&self, _schema: &str, _table: &str) -> Result<Option<String>> {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connectors::mysql_dialect::MYSQL_DIALECT;
+    use crate::connectors::postgres_dialect::POSTGRES_DIALECT;
+    use crate::connectors::sqlite_dialect::SQLITE_DIALECT;
+
+    #[test]
+    fn test_build_pk_bounds_query_all_dialects() {
+        assert_eq!(
+            MSSQL_DIALECT
+                .build_pk_bounds_query("dbo", "Orders", "OrderId", None)
+                .unwrap(),
+            "SELECT MIN([OrderId]) AS min_pk, MAX([OrderId]) AS max_pk FROM [dbo].[Orders]"
+        );
+        assert_eq!(
+            POSTGRES_DIALECT
+                .build_pk_bounds_query(
+                    "public",
+                    "orders",
+                    "order_id",
+                    Some("WHERE status = 'open'")
+                )
+                .unwrap(),
+            "SELECT MIN(\"order_id\") AS min_pk, MAX(\"order_id\") AS max_pk FROM \"public\".\"orders\" WHERE status = 'open'"
+        );
+        assert_eq!(
+            MYSQL_DIALECT
+                .build_pk_bounds_query("shop", "orders", "id", None)
+                .unwrap(),
+            "SELECT MIN(`id`) AS min_pk, MAX(`id`) AS max_pk FROM `shop`.`orders`"
+        );
+        assert_eq!(
+            SQLITE_DIALECT
+                .build_pk_bounds_query("main", "orders", "id", None)
+                .unwrap(),
+            "SELECT MIN(\"id\") AS min_pk, MAX(\"id\") AS max_pk FROM \"main\".\"orders\""
+        );
+    }
+
+    #[test]
+    fn test_build_pk_range_query_combines_filter_safely() {
+        assert_eq!(
+            MSSQL_DIALECT
+                .build_pk_range_query("dbo", "Orders", "OrderId", 1, 100, false, None)
+                .unwrap(),
+            "SELECT * FROM [dbo].[Orders] WHERE [OrderId] >= 1 AND [OrderId] < 100"
+        );
+        assert_eq!(
+            MSSQL_DIALECT
+                .build_pk_range_query(
+                    "dbo",
+                    "Orders",
+                    "OrderId",
+                    100,
+                    200,
+                    true,
+                    Some("WHERE [Status] = 'A' OR [Status] = 'B'")
+                )
+                .unwrap(),
+            "SELECT * FROM [dbo].[Orders] WHERE ([Status] = 'A' OR [Status] = 'B') AND ([OrderId] >= 100 AND [OrderId] <= 200)"
+        );
     }
 }

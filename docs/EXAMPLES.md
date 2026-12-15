@@ -41,7 +41,7 @@ When extracting via Delta Lake with a curated catalog (`./catalog/entries.json`)
 # 1. Inspect which enabled tables belong to the "hourly" schedule tag (no DB query needed)
 sql-extractor tables --catalog-dir ./catalog --schedule hourly --format text
 
-# 2. Extract only "hourly" tables concurrently, deleting CDC/CT tombstones and reseeding if retention expired
+# 2. Extract only "hourly" tables concurrently, partitioning large integer-PK tables, rotating Parquet files at 256 MB, deleting CDC/CT tombstones, and reseeding if retention expired
 sql-extractor extract \
   --catalog-dir ./catalog \
   --output ./output \
@@ -49,6 +49,8 @@ sql-extractor extract \
   --schedule hourly \
   --batch-size 50000 \
   --concurrency 4 \
+  --partitions 8 \
+  --target-file-size-mb 256 \
   --track-deletes \
   --auto-reseed-on-gap
 
@@ -107,7 +109,7 @@ sql-extractor extract  --connection "sqlite:///path/to/app.sqlite" --tables "mai
 
 ## Level 2 — Airflow & Container Usage
 
-The pre-built headless image (`ghcr.io/arthursteijn/sql-extractor:0.3.0`) compiles `--no-default-features --features mssql,postgres,mysql,sqlite,delta` by default with no Node.js or UI overhead and runs as non-root `uid 10001`. To build a slimmer single-DB image or include ADBC, override `CARGO_FEATURES` at build time (e.g. `--build-arg CARGO_FEATURES="mssql,delta"`).
+The pre-built headless image (`ghcr.io/arthursteijn/sql-extractor:0.4.0`) compiles `--no-default-features --features mssql,postgres,mysql,sqlite,delta` by default with no Node.js or UI overhead and runs as non-root `uid 10001`. To build a slimmer single-DB image or include ADBC, override `CARGO_FEATURES` at build time (e.g. `--build-arg CARGO_FEATURES="mssql,delta"`).
 
 ### 2A. Local One-Shot Docker Container
 
@@ -118,7 +120,7 @@ docker run --rm \
   -e MSSQL_CONN="$MSSQL_CONN" \
   -v "$(pwd)/catalog:/var/lib/sql-extractor/catalog" \
   -v "$(pwd)/output:/var/lib/sql-extractor/output" \
-  ghcr.io/arthursteijn/sql-extractor:0.3.0 \
+  ghcr.io/arthursteijn/sql-extractor:0.4.0 \
   extract --format delta --batch-size 50000 --concurrency 4
 ```
 

@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Stage 1: Build headless Rust binary (no Web UI / React / Node.js)
-FROM rust:1-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
 ARG CARGO_FEATURES="mssql,postgres,mysql,sqlite,delta"
 

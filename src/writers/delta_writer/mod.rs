@@ -1,4 +1,5 @@
 pub mod checkpoint;
+pub mod hash_diff;
 pub mod merge;
 pub mod schema;
 
@@ -21,7 +22,9 @@ use std::sync::Arc;
 use tracing::debug;
 use url::Url;
 
-use schema::{align_arrow_schema_with_delta, rows_to_record_batch};
+use schema::{
+    align_arrow_schema_with_delta, normalize_record_batch_for_delta, rows_to_record_batch,
+};
 
 pub fn path_to_url(path: &str) -> Result<Url> {
     if let Ok(url) = Url::parse(path)
@@ -136,6 +139,7 @@ pub struct DeltaWriter {
     first_batch_written: bool,
     cached_schema: Option<Arc<Schema>>,
     pending_state: Option<ExtractionState>,
+    target_file_size: Option<u64>,
 }
 
 impl DeltaWriter {
@@ -148,6 +152,7 @@ impl DeltaWriter {
             first_batch_written: false,
             cached_schema: None,
             pending_state: None,
+            target_file_size: None,
         }
     }
 
@@ -164,7 +169,14 @@ impl DeltaWriter {
             first_batch_written: false,
             cached_schema: None,
             pending_state: None,
+            target_file_size: None,
         }
+    }
+
+    /// Configure target Parquet file size in bytes (`None` or `Some(0)` disables rotation).
+    pub fn with_target_file_size(mut self, bytes: Option<u64>) -> Self {
+        self.target_file_size = bytes.filter(|&b| b > 0);
+        self
     }
 
     async fn write_prepared_record_batch(&mut self, record_batch: RecordBatch) -> Result<()> {
@@ -179,7 +191,11 @@ impl DeltaWriter {
 
         let mut guard = self.record_writer.lock().await;
         if guard.is_none() {
-            *guard = Some(RecordBatchWriter::for_table(table)?);
+            let mut rb_writer = RecordBatchWriter::for_table(table)?;
+            if let Some(size) = self.target_file_size {
+                rb_writer = rb_writer.with_target_file_size(size);
+            }
+            *guard = Some(rb_writer);
         }
         let writer = guard
             .as_mut()
@@ -193,6 +209,31 @@ impl Default for DeltaWriter {
     fn default() -> Self {
         Self::new(".rust_sql_extractor_delta")
     }
+}
+
+/// Initialize or overwrite a Delta table before launching concurrent partition writers.
+pub(crate) async fn init_table_for_parallel_write(
+    output_dir: &str,
+    storage_options: &HashMap<String, String>,
+    delta_fields: &[StructField],
+    overwrite: bool,
+) -> Result<DeltaTable> {
+    let save_mode = if overwrite {
+        SaveMode::Overwrite
+    } else {
+        SaveMode::Ignore
+    };
+    open_or_create_delta_table(output_dir, storage_options, delta_fields, save_mode).await
+}
+
+/// Commit `Add` actions produced by parallel partition writers in a single atomic Delta transaction.
+pub(crate) async fn commit_parallel_adds(
+    table: &mut DeltaTable,
+    adds: Vec<deltalake::kernel::Add>,
+    state: Option<ExtractionState>,
+) -> Result<()> {
+    let actions: Vec<Action> = adds.into_iter().map(Action::Add).collect();
+    commit_actions_with_state(table, actions, state).await
 }
 
 /// Ensure a valid Delta table exists on disk/storage even when 0 rows were extracted.
@@ -388,7 +429,14 @@ impl super::Writer for DeltaWriter {
             self.cached_schema = Some(schema);
         }
 
-        self.write_prepared_record_batch(batch.clone()).await
+        let delta_schema = self
+            .table
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Delta table not initialized"))?
+            .snapshot()?
+            .schema();
+        let normalized = normalize_record_batch_for_delta(batch, &delta_schema)?;
+        self.write_prepared_record_batch(normalized).await
     }
 
     fn set_commit_state(&mut self, state: ExtractionState) {
@@ -646,6 +694,295 @@ mod tests {
         let cnt = count_delta_table_rows(&table_dir).await?;
         let _ = tokio::fs::remove_dir_all(&table_dir).await;
         assert_eq!(cnt, 3, "All batches must be committed on finish()");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delta_writer_target_file_size_rotates_parquet_files() -> Result<()> {
+        use crate::writers::Writer;
+
+        let table_dir = std::env::temp_dir().join(format!("delta_test_rotate_{}", uuid_or_nanos()));
+        let _ = tokio::fs::remove_dir_all(&table_dir).await;
+        tokio::fs::create_dir_all(&table_dir).await?;
+
+        // Write 10 batches of 500 rows (5,000 total) with 8 KB target to force multi-file rotation
+        let mut writer =
+            DeltaWriter::new(table_dir.to_string_lossy()).with_target_file_size(Some(8 * 1024));
+
+        let payload = "x".repeat(200);
+        for batch_idx in 0..10_usize {
+            let start = batch_idx * 500;
+            let rows: Vec<serde_json::Value> = (start..start + 500)
+                .map(|i| json!({"id": i, "payload": format!("{}-{}", i, payload)}))
+                .collect();
+            let batch = make_test_batch(rows, "FullExtract", &format!("b{}", batch_idx + 1));
+            writer.write_batch(&batch).await?;
+        }
+        writer.finish().await?;
+
+        let mut parquet_count = 0usize;
+        let mut entries = tokio::fs::read_dir(&table_dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if entry.file_name().to_string_lossy().ends_with(".parquet") {
+                parquet_count += 1;
+            }
+        }
+
+        let row_count = count_delta_table_rows(&table_dir).await?;
+        let _ = tokio::fs::remove_dir_all(&table_dir).await;
+
+        assert_eq!(
+            row_count, 5_000,
+            "All rows must be committed across rotated files"
+        );
+        assert!(
+            parquet_count >= 2,
+            "Expected >= 2 rotated parquet files with 8 KB target, got {}",
+            parquet_count
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_parallel_adds_commit_atomically_in_single_transaction() -> Result<()> {
+        let table_dir = std::env::temp_dir().join(format!("delta_test_par_{}", uuid_or_nanos()));
+        let _ = tokio::fs::remove_dir_all(&table_dir).await;
+        tokio::fs::create_dir_all(&table_dir).await?;
+
+        let fields = vec![
+            StructField::new(
+                "id",
+                deltalake::kernel::DataType::Primitive(deltalake::kernel::PrimitiveType::Long),
+                false,
+            ),
+            StructField::new(
+                "val",
+                deltalake::kernel::DataType::Primitive(deltalake::kernel::PrimitiveType::String),
+                true,
+            ),
+        ];
+
+        let mut table = init_table_for_parallel_write(
+            &table_dir.to_string_lossy(),
+            &HashMap::new(),
+            &fields,
+            true,
+        )
+        .await?;
+        let base_version = table.version().unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            deltalake::arrow::datatypes::Field::new(
+                "id",
+                deltalake::arrow::datatypes::DataType::Int64,
+                false,
+            ),
+            deltalake::arrow::datatypes::Field::new(
+                "val",
+                deltalake::arrow::datatypes::DataType::Utf8,
+                true,
+            ),
+        ]));
+
+        let mut all_adds = Vec::new();
+        for part in 0..4_i64 {
+            let mut rb_writer = RecordBatchWriter::for_table(&table)?;
+            let ids: Vec<i64> = (part * 10..(part + 1) * 10).collect();
+            let vals: Vec<String> = ids.iter().map(|i| format!("v-{}", i)).collect();
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(deltalake::arrow::array::Int64Array::from(ids)),
+                    Arc::new(deltalake::arrow::array::StringArray::from(vals)),
+                ],
+            )?;
+            rb_writer.write(batch).await?;
+            all_adds.extend(rb_writer.flush().await?);
+        }
+
+        let state = ExtractionState {
+            schema: "dbo".to_string(),
+            table: "Orders".to_string(),
+            last_extraction: chrono::Utc::now(),
+            strategy_state: StrategyState::FullExtract { completed: true },
+        };
+        commit_parallel_adds(&mut table, all_adds, Some(state.clone())).await?;
+
+        assert_eq!(table.version().unwrap(), base_version + 1);
+        let row_count = count_delta_table_rows(&table_dir).await?;
+        let committed_state =
+            read_committed_state(&table_dir.to_string_lossy(), &HashMap::new()).await?;
+        let _ = tokio::fs::remove_dir_all(&table_dir).await;
+
+        assert_eq!(row_count, 40);
+        assert_eq!(committed_state, Some(state));
+        Ok(())
+    }
+
+    fn make_hashed_batch(rows: Vec<serde_json::Value>, batch_id: &str) -> ExtractedBatch {
+        let mut batch = make_test_batch(rows, "FullExtract", batch_id);
+        crate::data_extractor::hashing::apply_hashing(&mut batch).unwrap();
+        batch
+    }
+
+    async fn count_parquet_files(dir: &Path) -> Result<usize> {
+        let mut count = 0usize;
+        let mut entries = tokio::fs::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if entry.file_name().to_string_lossy().ends_with(".parquet") {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    #[tokio::test]
+    async fn test_hash_diff_merge_skips_unchanged_and_applies_surgical_updates() -> Result<()> {
+        use crate::writers::Writer;
+
+        let table_dir =
+            std::env::temp_dir().join(format!("delta_test_hash_diff_{}", uuid_or_nanos()));
+        let _ = tokio::fs::remove_dir_all(&table_dir).await;
+        tokio::fs::create_dir_all(&table_dir).await?;
+
+        let pks = vec!["id".to_string()];
+
+        // Run 1: Baseline load of 10 rows across 2 batches -> commits once
+        {
+            let mut w1 = MergeDeltaWriter::new(table_dir.to_string_lossy(), pks.clone(), "_hash");
+            let b1 = make_hashed_batch(
+                (1..=5)
+                    .map(|i| json!({"id": i, "val": format!("v{}", i)}))
+                    .collect(),
+                "b1",
+            );
+            let b2 = make_hashed_batch(
+                (6..=10)
+                    .map(|i| json!({"id": i, "val": format!("v{}", i)}))
+                    .collect(),
+                "b2",
+            );
+            w1.write_batch_with_hash_merge(&b1).await?;
+            w1.write_batch_with_hash_merge(&b2).await?;
+            w1.finish().await?;
+        }
+
+        let files_after_run1 = count_parquet_files(&table_dir).await?;
+        assert_eq!(count_delta_table_rows(&table_dir).await?, 10);
+
+        // Run 2: Identical rows -> writes 0 new Parquet files
+        {
+            let mut w2 = MergeDeltaWriter::new(table_dir.to_string_lossy(), pks.clone(), "_hash");
+            let b = make_hashed_batch(
+                (1..=10)
+                    .map(|i| json!({"id": i, "val": format!("v{}", i)}))
+                    .collect(),
+                "b3",
+            );
+            w2.write_batch_with_hash_merge(&b).await?;
+            w2.finish().await?;
+        }
+        let files_after_run2 = count_parquet_files(&table_dir).await?;
+        assert_eq!(
+            files_after_run2, files_after_run1,
+            "Unchanged re-run must not write any new Parquet files"
+        );
+
+        // Run 3: 1 updated (id=3), 1 inserted (id=11), 1 deleted (id=1) with track_deletes=true
+        {
+            let mut w3 = MergeDeltaWriter::new(table_dir.to_string_lossy(), pks, "_hash")
+                .with_track_deletes(true);
+            let mut rows: Vec<serde_json::Value> = (2..=10)
+                .map(|i| {
+                    if i == 3 {
+                        json!({"id": 3, "val": "v3_updated"})
+                    } else {
+                        json!({"id": i, "val": format!("v{}", i)})
+                    }
+                })
+                .collect();
+            rows.push(json!({"id": 11, "val": "v11"}));
+            let b = make_hashed_batch(rows, "b4");
+            w3.write_batch_with_hash_merge(&b).await?;
+            w3.finish().await?;
+        }
+
+        let final_count = count_delta_table_rows(&table_dir).await?;
+        assert_eq!(
+            final_count, 10,
+            "9 kept + 1 updated + 1 inserted - 1 deleted = 10"
+        );
+
+        let url = path_to_url(&table_dir.to_string_lossy())?;
+        let table = deltalake::open_table(url).await?;
+        let ctx = deltalake::datafusion::prelude::SessionContext::new();
+        table.update_datafusion_session(&ctx.state())?;
+        ctx.register_table("t", table.table_provider().await?)?;
+        let updated_df = ctx
+            .sql("SELECT val FROM t WHERE id = 3")
+            .await?
+            .collect()
+            .await?;
+        let val =
+            deltalake::arrow::util::display::array_value_to_string(updated_df[0].column(0), 0)?;
+        assert_eq!(val, "v3_updated");
+
+        let deleted_df = ctx
+            .sql("SELECT COUNT(*) FROM t WHERE id = 1")
+            .await?
+            .collect()
+            .await?;
+        let del_cnt = deleted_df[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<deltalake::arrow::array::Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(del_cnt, 0);
+
+        let _ = tokio::fs::remove_dir_all(&table_dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_hash_diff_merge_composite_pk() -> Result<()> {
+        use crate::writers::Writer;
+
+        let table_dir =
+            std::env::temp_dir().join(format!("delta_test_hash_comp_{}", uuid_or_nanos()));
+        let _ = tokio::fs::remove_dir_all(&table_dir).await;
+        tokio::fs::create_dir_all(&table_dir).await?;
+
+        let pks = vec!["order_id".to_string(), "line_id".to_string()];
+
+        let mut w1 = MergeDeltaWriter::new(table_dir.to_string_lossy(), pks.clone(), "_hash");
+        w1.write_batch_with_hash_merge(&make_hashed_batch(
+            vec![
+                json!({"order_id": 1, "line_id": 1, "qty": 10}),
+                json!({"order_id": 1, "line_id": 2, "qty": 20}),
+                json!({"order_id": 2, "line_id": 1, "qty": 30}),
+            ],
+            "b1",
+        ))
+        .await?;
+        w1.finish().await?;
+
+        let mut w2 = MergeDeltaWriter::new(table_dir.to_string_lossy(), pks, "_hash")
+            .with_track_deletes(true);
+        w2.write_batch_with_hash_merge(&make_hashed_batch(
+            vec![
+                json!({"order_id": 1, "line_id": 1, "qty": 15}), // updated
+                json!({"order_id": 1, "line_id": 2, "qty": 20}), // unchanged
+                                                                 // (2,1) deleted
+            ],
+            "b2",
+        ))
+        .await?;
+        w2.finish().await?;
+
+        let cnt = count_delta_table_rows(&table_dir).await?;
+        let _ = tokio::fs::remove_dir_all(&table_dir).await;
+        assert_eq!(cnt, 2);
         Ok(())
     }
 

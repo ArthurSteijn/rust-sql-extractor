@@ -2,6 +2,7 @@ pub mod cdc;
 pub mod change_tracking;
 pub mod full;
 pub mod hashing;
+pub mod partitioning;
 pub mod watermark;
 
 pub use crate::connectors::{
@@ -83,6 +84,20 @@ pub struct ExtractionOptions {
     pub concurrency: usize,
     /// Automatically re-run a full baseline extract if incremental retention expired
     pub auto_reseed_on_gap: bool,
+    /// Optional target Parquet file size in MB (`None` or `Some(0)` disables rotation)
+    pub target_file_size_mb: Option<u64>,
+    /// Number of parallel PK range partitions for full table extraction (defaults to 1)
+    pub partitions: usize,
+}
+
+impl ExtractionOptions {
+    /// Convert `target_file_size_mb` to bytes for `DeltaWriter` / `MergeDeltaWriter`.
+    /// Returns `None` when unset or `0`.
+    pub fn target_file_size_bytes(&self) -> Option<u64> {
+        self.target_file_size_mb
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+    }
 }
 
 impl Default for ExtractionOptions {
@@ -93,6 +108,8 @@ impl Default for ExtractionOptions {
             force_full: false,
             concurrency: 4,
             auto_reseed_on_gap: false,
+            target_file_size_mb: None,
+            partitions: 1,
         }
     }
 }
@@ -395,7 +412,9 @@ impl<'a> DataExtractor<'a> {
                 advice.primary_key_columns.clone(),
                 "_hash",
                 self.storage_options.clone(),
-            );
+            )
+            .with_target_file_size(options.target_file_size_bytes())
+            .with_track_deletes(options.track_deletes);
             return self
                 .extract_full_with_hash_merge(advice, options, &mut writer, &table_path, total_rows)
                 .await;
@@ -417,7 +436,8 @@ impl<'a> DataExtractor<'a> {
                         advice.primary_key_columns.clone(),
                         "__$operation",
                         self.storage_options.clone(),
-                    );
+                    )
+                    .with_target_file_size(options.target_file_size_bytes());
                     self.extract_cdc_incremental(
                         advice,
                         capture_instance,
@@ -432,7 +452,8 @@ impl<'a> DataExtractor<'a> {
                     let mut writer = DeltaWriter::new_with_storage_options(
                         &table_path,
                         self.storage_options.clone(),
-                    );
+                    )
+                    .with_target_file_size(options.target_file_size_bytes());
                     self.extract_cdc_incremental(
                         advice,
                         capture_instance,
@@ -460,7 +481,8 @@ impl<'a> DataExtractor<'a> {
                         advice.primary_key_columns.clone(),
                         "SYS_CHANGE_OPERATION",
                         self.storage_options.clone(),
-                    );
+                    )
+                    .with_target_file_size(options.target_file_size_bytes());
                     self.extract_change_tracking_incremental(
                         advice,
                         state,
@@ -474,7 +496,8 @@ impl<'a> DataExtractor<'a> {
                     let mut writer = DeltaWriter::new_with_storage_options(
                         &table_path,
                         self.storage_options.clone(),
-                    );
+                    )
+                    .with_target_file_size(options.target_file_size_bytes());
                     self.extract_change_tracking_incremental(
                         advice,
                         state,
@@ -502,7 +525,8 @@ impl<'a> DataExtractor<'a> {
                     let mut writer = DeltaWriter::new_with_storage_options(
                         &table_path,
                         self.storage_options.clone(),
-                    );
+                    )
+                    .with_target_file_size(options.target_file_size_bytes());
                     self.extract_watermark(
                         advice,
                         column,
@@ -520,7 +544,8 @@ impl<'a> DataExtractor<'a> {
                 let mut writer = DeltaWriter::new_with_storage_options(
                     &table_path,
                     self.storage_options.clone(),
-                );
+                )
+                .with_target_file_size(options.target_file_size_bytes());
                 self.extract_full(advice, options, &mut writer, &table_path, total_rows)
                     .await
             }
@@ -1397,5 +1422,23 @@ mod arrow_tests {
 
         let _ = tokio::fs::remove_dir_all(&out_dir).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::*;
+
+    #[test]
+    fn test_extraction_options_target_file_size_bytes() {
+        let mut opts = ExtractionOptions::default();
+        assert_eq!(opts.target_file_size_mb, None);
+        assert_eq!(opts.target_file_size_bytes(), None);
+
+        opts.target_file_size_mb = Some(0);
+        assert_eq!(opts.target_file_size_bytes(), None);
+
+        opts.target_file_size_mb = Some(256);
+        assert_eq!(opts.target_file_size_bytes(), Some(256 * 1024 * 1024));
     }
 }

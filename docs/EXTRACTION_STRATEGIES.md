@@ -301,9 +301,12 @@ When `reset_extraction_state()` is called:
 **Note**: This is correct - watermark naturally falls back to full
 
 ### For tables with hashing
-**Current behavior**: _hash column is added in Full extract
-**Next behavior**: MergeDeltaWriter compares hashes, upserts only changed rows
-**Result**: Deduplication without needing CDC/CT
+**Current behavior**: `_hash` column is added in Full extract on the baseline run and committed once.
+**Next behavior**: `MergeDeltaWriter` loads existing `(PK..., _hash)` pairs from the target Delta table via DataFusion, skips unchanged rows (`0` Parquet files written when nothing changed), and applies only inserted/updated rows (plus source-deleted rows when `--track-deletes` is enabled) in a single commit cycle.
+**Result**: True incremental hash-diff deduplication without needing CDC/CT.
+
+### Intra-Table Parallel Range Partitioning (`--partitions`)
+For `FullExtract` (including initial `force_full` baselines and `custom_filter` runs without row hashing), setting `--partitions N` (`1..=32`) automatically splits tables with a single integer primary key across `N` non-overlapping PK ranges (`MIN(pk)..=MAX(pk)`), streams each range concurrently into parallel `RecordBatchWriter`s, and commits all Parquet files atomically in a single Delta transaction. Non-eligible tables fall back transparently to single-stream extraction.
 
 ---
 

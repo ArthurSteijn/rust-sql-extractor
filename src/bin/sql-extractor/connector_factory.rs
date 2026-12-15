@@ -540,7 +540,8 @@ mod tests {
                 None,
             )
             .unwrap();
-            assert!(!conn.supports_arrow_stream());
+            #[cfg(any(feature = "delta", feature = "adbc"))]
+            assert!(conn.supports_arrow_stream());
         }
 
         #[cfg(feature = "postgres")]
@@ -553,6 +554,8 @@ mod tests {
             .unwrap();
             assert_eq!(conn.dialect().name(), "postgres");
             assert_eq!(conn.dialect().default_schema(), "public");
+            #[cfg(any(feature = "delta", feature = "adbc"))]
+            assert!(!conn.supports_arrow_stream());
         }
 
         #[cfg(feature = "mysql")]

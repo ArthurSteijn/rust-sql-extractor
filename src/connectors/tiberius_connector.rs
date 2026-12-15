@@ -212,6 +212,81 @@ impl Connector for TiberiusConnector {
         )
         .boxed()
     }
+
+    #[cfg(any(feature = "delta", feature = "adbc"))]
+    fn supports_arrow_stream(&self) -> bool {
+        true
+    }
+
+    #[cfg(any(feature = "delta", feature = "adbc"))]
+    fn query_record_batches(
+        &self,
+        _table_name: &str,
+        query: &str,
+        batch_size: usize,
+    ) -> Option<BoxStream<'static, Result<arrow_array::RecordBatch>>> {
+        use crate::connectors::tiberius_arrow::RowBatchBuilder;
+
+        let conn_str = self.conn_str.clone();
+        let query = query.to_string();
+        let effective_batch_size = if batch_size == 0 { 100_000 } else { batch_size };
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+
+        tokio::spawn(async move {
+            let res = async {
+                let mut client = connect_client(&conn_str).await?;
+                let mut stream = client.query(query, &[]).await?;
+                let mut builder: Option<RowBatchBuilder> = None;
+
+                while let Some(item) = stream.try_next().await? {
+                    match item {
+                        QueryItem::Metadata(meta) => {
+                            if builder.is_none() && !meta.columns().is_empty() {
+                                builder = Some(RowBatchBuilder::from_columns(
+                                    meta.columns(),
+                                    effective_batch_size,
+                                ));
+                            }
+                        }
+                        QueryItem::Row(row) => {
+                            let b = builder.get_or_insert_with(|| {
+                                RowBatchBuilder::from_columns(row.columns(), effective_batch_size)
+                            });
+                            b.append_row(&row)?;
+
+                            if b.len() >= effective_batch_size {
+                                let record_batch = b.finish_batch()?;
+                                if tx.send(Ok(record_batch)).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(mut b) = builder
+                    && !b.is_empty()
+                {
+                    let record_batch = b.finish_batch()?;
+                    let _ = tx.send(Ok(record_batch)).await;
+                }
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+
+            if let Err(e) = res {
+                let _ = tx.send(Err(e)).await;
+            }
+        });
+
+        Some(
+            stream::unfold(
+                rx,
+                |mut rx| async move { rx.recv().await.map(|val| (val, rx)) },
+            )
+            .boxed(),
+        )
+    }
 }
 
 /// Convert an `f64` decoded by Tiberius from `MONEY`/`SMALLMONEY` into an exact
@@ -688,5 +763,13 @@ mod tests {
 
         let c3 = money_f64_to_cell(f64::NAN);
         assert!(matches!(c3, CellValue::Float64(v) if v.is_nan()));
+    }
+
+    #[cfg(any(feature = "delta", feature = "adbc"))]
+    #[test]
+    fn test_tiberius_supports_arrow_stream_is_true() {
+        let conn =
+            TiberiusConnector::new("server=localhost;database=master;integratedSecurity=true");
+        assert!(conn.supports_arrow_stream());
     }
 }

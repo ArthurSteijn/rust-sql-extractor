@@ -6,7 +6,7 @@
 
 ## 1. Build the Headless Container
 
-The repository includes a multi-stage [`Dockerfile`](../Dockerfile) (`rust:1-bookworm` builder → `debian:bookworm-slim` runtime) and [`.dockerignore`](../.dockerignore):
+The repository includes a multi-stage [`Dockerfile`](../Dockerfile) (`rust:1.100.1-bookworm` builder → `debian:bookworm-slim` runtime) and [`.dockerignore`](../.dockerignore):
 
 ```bash
 # Default headless build (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite + Delta Lake / ADLS / OneLake)
@@ -246,6 +246,34 @@ When finished, stop and clean up the local stack and volumes with:
 ```bash
 docker compose down -v
 ```
+
+### Large-Scale Benchmark Harness (`scripts/benchmark-airflow.sh`)
+
+To spin up this Compose stack, seed a richly differentiated AdventureWorks-style benchmark database (`200M` `SalesLT.SalesOrderDetailEnlarged` rows + `1M` `SalesLT.Customer` rows by default), time repeated Airflow Delta extractions, and benchmark `SalesLT.Customer` Hash Full before and after DML changes:
+
+```bash
+# Full 200M Orders (3 runs) + 1M Customer Hash Full (Run 1 -> Mutate -> Run 2)
+./scripts/benchmark-airflow.sh --runs 3
+
+# Match the 100M benchmark with 4 parallel PK range partitions and 256 MB Parquet rotation
+SQL_EXTRACTOR_CONNECTOR=tiberius \
+SQL_EXTRACTOR_PARTITIONS=4 \
+SQL_EXTRACTOR_TARGET_FILE_SIZE_MB=256 \
+./scripts/benchmark-airflow.sh --skip-seed --orders-rows 100000000 --customer-rows 1000000 --runs 1
+
+# Fast end-to-end smoke test (100k Orders, 10k Customers, 2 runs + teardown)
+./scripts/benchmark-airflow.sh --smoke-test --teardown
+```
+
+On Windows PowerShell (forwarding to WSL):
+
+```powershell
+.\scripts\benchmark-airflow.ps1 --smoke-test --teardown
+```
+
+The DAG and Compose definitions forward `SQL_EXTRACTOR_CONNECTOR`, `ADBC_DRIVER`, `ADBC_DRIVER_PATH`, `SQL_EXTRACTOR_PARTITIONS`, `SQL_EXTRACTOR_TARGET_FILE_SIZE_MB`, and `SQL_EXTRACTOR_BATCH_SIZE` to each spawned extraction container, and `benchmark-airflow.sh` triggers runs via `airflow dags trigger` with `airflow tasks state` polling to avoid racing the standalone Airflow scheduler. Reports (`summary.txt`, `summary.json`, and per-run Airflow task logs) are written under `output/benchmarks/<timestamp>/`.
+
+See [Benchmarks](BENCHMARKS.md) for measured `100M`-row Tiberius (`p=1` / `p=4`, up to `491,586 rows/s`) vs. ADBC results and `1M`-row incremental hash-diff numbers.
 
 ---
 

@@ -16,12 +16,14 @@ on:
 
 jobs:
   docker:
-    runs-on: ubuntu-latest
+    if: github.repository == 'ArthurSteijn/rust-sql-extractor' || !startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write
     steps:
       - name: Free runner disk space
+        if: runner.environment == 'github-hosted'
         run: sudo rm -rf /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
       - uses: actions/checkout@v7

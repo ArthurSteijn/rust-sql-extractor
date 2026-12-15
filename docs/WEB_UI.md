@@ -50,7 +50,7 @@ Navigate to `http://localhost:8080` (or your custom port).
 - **Metadata display** — Primary keys, recommendation summary, timestamps
 - **Data Preview** — Toggle between Source database and Target (extracted Delta table), inspect the `[source]`/`[target]` reference and executed query, and filter rows server-side with AST-validated WHERE predicates
 - **Extractions Tab** — View per-table run history (status, strategy, row counts, duration, and SQL query)
-- **Run Options** — Configure `batch_size`, `concurrency`, `force_full`, `track_deletes`, and `auto_reseed_on_gap` before triggering a run from the header
+- **Run Options** — Configure `batch_size`, `concurrency`, `partitions` (`1..=32`), `target_file_size_mb` (`0..=4096`), `force_full`, `track_deletes`, and `auto_reseed_on_gap` before triggering a run from the header (or via `POST /api/runs/start` `options`)
 
 ### Actions
 - **Refresh** — Re-scan database and update catalog with latest metadata

@@ -10,13 +10,13 @@ This document describes the unit and integration test suites in **rust-sql-extra
 |------|--------------|-------|-------------|
 | [`integration_metadata.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_metadata.rs) | `mssql`, `delta` | 5 | Metadata extraction, enhanced schema discovery, and `ExtractionAdvisor` |
 | [`integration_extraction.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_extraction.rs) | `mssql`, `delta` | 8 | Writer formats, Delta extraction, row hashing, catalog workflow, CDC merge & force-full |
-| [`integration_mssql.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_mssql.rs) | `mssql` *(+ OneLake env tests)* | 5 | Connectivity smoke tests, schema diagnostics, and optional OneLake extraction tests |
+| [`integration_mssql.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_mssql.rs) | `mssql` *(+ OneLake env tests)* | 6 | Connectivity smoke tests, Arrow stream parity, schema diagnostics, and optional OneLake extraction tests |
 | [`integration_postgres.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_postgres.rs) | `postgres`, `delta` | 4 | PostgreSQL metadata, advisor/catalog, rich types, watermark/filter/hash & Delta E2E |
 | [`integration_mysql.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_mysql.rs) | `mysql`, `delta` | 4 | MySQL / MariaDB metadata, advisor/catalog, rich types, watermark/filter/hash & Delta E2E |
-| [`integration_sqlite.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_sqlite.rs) | `sqlite`, `delta` | 4 | Self-contained SQLite metadata, advisor/catalog, rich types, watermark/filter/hash & Delta E2E |
+| [`integration_sqlite.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_sqlite.rs) | `sqlite`, `delta` | 6 | Self-contained SQLite metadata, advisor/catalog, rich types, partitioning, hash-diff merge & Delta E2E |
 | [`integration_adbc.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_adbc.rs) | `adbc`, `delta` | 1 | Live Arrow ADBC extraction to Delta Lake |
 
-In addition, **unit tests** run without external database dependencies across `src/lib.rs` (91 tests) and `src/bin/sql-extractor` (33 tests).
+In addition, **unit tests** run without external database dependencies across `src/lib.rs` (109 tests) and `src/bin/sql-extractor` (37 tests).
 
 ---
 
@@ -48,6 +48,7 @@ In addition, **unit tests** run without external database dependencies across `s
 - **`mssql_discover_and_extract`** — Discovers `SalesOrderHeader` schema and extracts typed batches.
 - **`test_schema_diagnostic`** — Diagnostic check for schema/table listing queries.
 - **`test_customer_extract_to_onelake`** & **`test_address_extract_to_onelake`** — Live Microsoft Fabric OneLake writes (require OneLake / Azure env vars).
+- **`mssql_arrow_stream_matches_typed_rows`** — Verifies Tiberius direct Arrow `RecordBatch` streaming matches `query_batches` row counts and values.
 
 ---
 
@@ -75,6 +76,8 @@ In addition, **unit tests** run without external database dependencies across `s
 - **`test_sqlite_advisor_and_catalog_refresh_e2e`** — Validates `ExtractionAdvisor` and `Catalog` persistence.
 - **`test_sqlite_rich_types_and_writers_e2e`** — Verifies SQLite storage classes (`INTEGER`, `REAL`, `TEXT`, `BLOB`) across CSV and JSON Lines writers.
 - **`test_sqlite_delta_e2e_watermark_filter_hash_and_empty`** — End-to-end Delta extraction covering incremental watermarks, filters, hash-based merges, and empty tables.
+- **`test_sqlite_partitioned_full_extract_e2e`** — Verifies intra-table parallel PK range partitioning across 4 concurrent streams into Delta Lake.
+- **`test_sqlite_hash_diff_merge_incremental_e2e`** — Verifies incremental hash-diff Delta merges across inserts, updates, and soft/hard delete tracking.
 
 ---
 

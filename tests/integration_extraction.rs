@@ -197,6 +197,7 @@ mod extraction_tests {
             force_full: false,
             concurrency: 4,
             auto_reseed_on_gap: false,
+            ..Default::default()
         };
 
         let result = extractor.extract_table(&advice, None, &options).await?;
@@ -466,6 +467,7 @@ mod extraction_tests {
             force_full: false,
             concurrency: 4,
             auto_reseed_on_gap: false,
+            ..Default::default()
         };
 
         let result = extractor.extract_table(&advice, None, &options).await?;
@@ -554,6 +556,7 @@ mod extraction_tests {
             batch_size: 1000,
             concurrency: 4,
             auto_reseed_on_gap: false,
+            ..Default::default()
         };
 
         let result = extractor.extract_table(&advice, None, &options).await?;

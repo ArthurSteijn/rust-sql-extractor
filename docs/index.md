@@ -13,7 +13,7 @@ A high-performance Rust library, CLI, Web UI, and headless container for extract
 
 ### Prerequisites
 
-- **Rust 1.89+** (Edition 2024; install via [rustup](https://rustup.rs/))
+- **Rust 1.100.1+** (Edition 2024; install via [rustup](https://rustup.rs/))
 - Access to a supported database (**SQL Server / Azure SQL**, **PostgreSQL**, **MySQL / MariaDB**, or **SQLite** — or use Docker for headless container runs)
 
 ### Pre-Built Binaries & Container Image
@@ -21,8 +21,8 @@ A high-performance Rust library, CLI, Web UI, and headless container for extract
 Download release archives (`tar.gz` / `zip`) from [GitHub Releases](https://github.com/ArthurSteijn/rust-sql-extractor/releases), or pull the headless container image:
 
 ```bash
-docker pull ghcr.io/arthursteijn/sql-extractor:0.3.0
-docker run --rm ghcr.io/arthursteijn/sql-extractor:0.3.0 --help
+docker pull ghcr.io/arthursteijn/sql-extractor:0.4.0
+docker run --rm ghcr.io/arthursteijn/sql-extractor:0.4.0 --help
 ```
 
 ### Install CLI from Source
@@ -67,8 +67,8 @@ sql-extractor extract --tables "SalesLT.Customer" --format csv --output ./export
 # List catalog tables for orchestrators (filterable by --schedule tag)
 sql-extractor tables --schedule hourly --format json
 
-# Extract all catalog entries tagged "hourly" with 4 parallel workers
-sql-extractor extract --schedule hourly --concurrency 4 --track-deletes
+# Extract all catalog entries tagged "hourly" with 4 parallel workers, 8 PK partitions, and 256 MB Parquet file rotation
+sql-extractor extract --schedule hourly --concurrency 4 --partitions 8 --target-file-size-mb 256 --track-deletes
 
 # Launch the Web UI (alias: `ui`) or run the headless scheduler
 sql-extractor start --port 8080
@@ -84,6 +84,14 @@ sql-extractor schedule --api --port 8080
 | `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
 | `--output`, `-o` | `./output` | Output directory or `abfss://` / OneLake URL |
 | `--catalog-dir` | `./catalog` | Directory for persistent catalog state |
+
+### Extract Performance Flags
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--concurrency` | `4` | Max concurrent tables (`1..=64`) |
+| `--partitions` | `1` (`$SQL_EXTRACTOR_PARTITIONS`) | Parallel PK-range partitions per large integer-PK table (`1..=32`) |
+| `--target-file-size-mb` | unset (`$SQL_EXTRACTOR_TARGET_FILE_SIZE_MB`) | Target Delta Parquet file size in MB (`0` disables rotation) |
 
 ## Where Next?
 

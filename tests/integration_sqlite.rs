@@ -440,3 +440,133 @@ async fn test_sqlite_delta_e2e_watermark_filter_hash_and_empty() -> Result<()> {
     let _ = fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+#[cfg(feature = "delta")]
+#[tokio::test]
+async fn test_sqlite_partitioned_full_extract_e2e() -> Result<()> {
+    use rust_sql_extractor::data_extractor::{DataExtractor, ExtractionOptions};
+
+    let (dir, connector) = setup_sqlite_db("sqlite_e2e_partitioned").await?;
+
+    for id in 3..=100_i64 {
+        let sql = format!(
+            "INSERT INTO product_notes (note_id, title, body) VALUES ({}, 'Title {}', 'Body {}')",
+            id, id, id
+        );
+        exec_sql(&connector, &sql).await?;
+    }
+
+    let advisor = ExtractionAdvisor::new(&connector);
+    let mut advice = advisor.advise_table("main", "product_notes").await?;
+    advice.strategy = ExtractionStrategy::FullExtract;
+
+    let out_dir = dir.join("delta_partitioned");
+    let extractor = DataExtractor::new(&connector, out_dir.to_string_lossy());
+    let opts = ExtractionOptions {
+        batch_size: 10,
+        partitions: 4,
+        ..ExtractionOptions::default()
+    };
+
+    let result = extractor.extract_table(&advice, None, &opts).await?;
+    assert_eq!(result.rows_extracted, 100);
+    assert!(
+        result.query.contains("partitioned across"),
+        "Expected partitioned extraction summary query, got: {}",
+        result.query
+    );
+
+    let table_path = out_dir.join("main").join("product_notes");
+    let url =
+        rust_sql_extractor::writers::delta_writer::path_to_url(&table_path.to_string_lossy())?;
+    let table = deltalake::open_table(url).await?;
+    let ctx = deltalake::datafusion::prelude::SessionContext::new();
+    table.update_datafusion_session(&ctx.state())?;
+    ctx.register_table("t", table.table_provider().await?)?;
+    let df = ctx
+        .sql("SELECT COUNT(*), MIN(note_id), MAX(note_id) FROM t")
+        .await?;
+    let batches = df.collect().await?;
+    let cnt = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<deltalake::arrow::array::Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(cnt, 100);
+
+    let _ = fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[cfg(feature = "delta")]
+#[tokio::test]
+async fn test_sqlite_hash_diff_merge_incremental_e2e() -> Result<()> {
+    use rust_sql_extractor::data_extractor::{DataExtractor, ExtractionOptions};
+
+    let (dir, connector) = setup_sqlite_db("sqlite_e2e_hash_diff").await?;
+    let advisor = ExtractionAdvisor::new(&connector);
+    let mut advice = advisor.advise_table("main", "product_notes").await?;
+    advice.strategy = ExtractionStrategy::FullExtract;
+    advice.use_hashing = true;
+
+    let out_dir = dir.join("delta_hash_diff");
+    let extractor = DataExtractor::new(&connector, out_dir.to_string_lossy());
+    let opts = ExtractionOptions {
+        batch_size: 100,
+        track_deletes: true,
+        ..ExtractionOptions::default()
+    };
+
+    // Run 1: Initial baseline (2 rows)
+    let r1 = extractor.extract_table(&advice, None, &opts).await?;
+    assert_eq!(r1.rows_extracted, 2);
+
+    // Mutate SQLite: update row 1, delete row 2, insert row 3
+    exec_sql(
+        &connector,
+        "UPDATE product_notes SET body = 'Updated A' WHERE note_id = 1",
+    )
+    .await?;
+    exec_sql(&connector, "DELETE FROM product_notes WHERE note_id = 2").await?;
+    exec_sql(
+        &connector,
+        "INSERT INTO product_notes (note_id, title, body) VALUES (3, 'Widget C', 'New C')",
+    )
+    .await?;
+
+    // Run 2: Incremental hash-diff merge
+    let r2 = extractor
+        .extract_table(&advice, Some(r1.state), &opts)
+        .await?;
+    assert_eq!(r2.rows_extracted, 2);
+
+    let table_path = out_dir.join("main").join("product_notes");
+    let url =
+        rust_sql_extractor::writers::delta_writer::path_to_url(&table_path.to_string_lossy())?;
+    let table = deltalake::open_table(url).await?;
+    let ctx = deltalake::datafusion::prelude::SessionContext::new();
+    table.update_datafusion_session(&ctx.state())?;
+    ctx.register_table("t", table.table_provider().await?)?;
+
+    let df = ctx
+        .sql("SELECT note_id, body FROM t ORDER BY note_id")
+        .await?;
+    let batches = df.collect().await?;
+    let ids = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<deltalake::arrow::array::Int64Array>()
+        .unwrap();
+    let body0 = deltalake::arrow::util::display::array_value_to_string(batches[0].column(1), 0)?;
+    let body1 = deltalake::arrow::util::display::array_value_to_string(batches[0].column(1), 1)?;
+
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.value(0), 1);
+    assert_eq!(body0, "Updated A");
+    assert_eq!(ids.value(1), 3);
+    assert_eq!(body1, "New C");
+
+    let _ = fs::remove_dir_all(&dir).await;
+    Ok(())
+}

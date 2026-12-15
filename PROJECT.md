@@ -116,6 +116,12 @@ To Do List
   - [x] Optimize Delta merge operations to use IN clause predicates *(Completed: Implemented IN clause predicates via datafusion Expression API - reduced from 21 transactions per batch to 2 (1 delete + 1 insert))*
   - [0] Migrate to native MERGE API *(Deferred: See [FUTURE_OPTIMIZATIONS.md](docs/FUTURE_OPTIMIZATIONS.md) - would reduce from 2 to 1 transaction per batch (10% further improvement), but current performance is excellent with IN clauses (90% improvement achieved))*
   - [x] See if we can speed up the cargo install --path . --features mssql,delta,ui --force
+  - [x] Upgrade / pin Rust toolchain & MSRV to Rust 1.100.1 (Edition 2024) across `rust-toolchain.toml`, `Cargo.toml` (`rust-version`), `Dockerfile`, and CI workflows.
+  - [x] Direct `TiberiusConnector` → Arrow column builders (`query_record_batches` / `supports_arrow_stream()`) to bypass intermediate `TypedRow` / `CellValue` allocations.
+  - [x] Intra-table parallel range partitioning (`--partitions`, `ExtractionOptions.partitions`) across single integer PK ranges with atomic Delta commit.
+  - [x] Configurable Delta Parquet file rotation (`--target-file-size-mb`, `target_file_size_bytes`) via `RecordBatchWriter::with_target_file_size`.
+  - [x] True incremental hash-diff merge for `FullExtract` + `use_hashing: true` (`hash_diff.rs`, skipping unchanged rows and supporting `--track-deletes`).
+  - [x] End-to-end 100M Orders (`491,586 rows/s` Tiberius `p=4`, `355,187 rows/s` ADBC `p=4`) / 1M Customer Hash Full Airflow benchmarks ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 - **CI/CD**
   - [ ] Add GitHub Actions for CI/CD.
     -[ ] CI test: test, build, install, connect to MSSQL, extract metadata, extract data, upsert demo db, extract data, compare rows

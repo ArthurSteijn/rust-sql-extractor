@@ -9,8 +9,14 @@ This document tracks optional performance optimizations beyond the current imple
   - Composite primary key deletes build exact tuple predicates combined into a balanced binary OR tree (`combine_with_or`), avoiding Cartesian-product false deletes and deep DataFusion recursion stack overflows without chunking into dozens of transactions.
 - **Parallel Table Extraction**:
   - `DataExtractor` extracts multiple catalog tables concurrently up to `--concurrency` (default `4`, configurable `1..=64`) with reload-and-merge catalog checkpointing (`Catalog::checkpoint_extraction_state`).
-- **Zero-JSON Arrow Streaming (ADBC)**:
-  - When using `--connector adbc`, Arrow `RecordBatch` streams flow directly into `DeltaWriter` without row-by-row JSON serialization.
+- **Zero-JSON Arrow Streaming (ADBC & Native Tiberius)**:
+  - Both `--connector adbc` and native `TiberiusConnector` (`--connector tiberius`, via `src/connectors/tiberius_arrow.rs` `RowBatchBuilder`) stream Apache Arrow `RecordBatch`es directly into `DeltaWriter` without intermediate `TypedRow`/`CellValue` allocations.
+- **Intra-Table Parallel Range Partitioning (`--partitions`)**:
+  - `DataExtractor::try_extract_full_partitioned` (`src/data_extractor/partitioning.rs`) splits large single-integer-PK tables across `N` (`1..=32`) contiguous PK ranges, streams them concurrently into parallel `RecordBatchWriter`s, and commits all `Add` actions atomically in one Delta transaction.
+- **Configurable Delta Parquet File Rotation (`--target-file-size-mb`)**:
+  - `DeltaWriter` and `MergeDeltaWriter` pass `.with_target_file_size(bytes)` to `deltalake::writer::RecordBatchWriter` so large extracts produce downstream-friendly multi-file Parquet outputs instead of a single multi-GB file.
+- **True Incremental Hash-Diff Merge (`hash_diff.rs`)**:
+  - `MergeDeltaWriter::write_batch_with_hash_merge` loads existing `(PK..., _hash)` values via DataFusion, skips unchanged rows (writing zero Parquet files on unchanged re-runs), and commits only inserted, updated, and (with `--track-deletes`) deleted rows in one commit cycle.
 
 ---
 

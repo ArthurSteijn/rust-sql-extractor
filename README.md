@@ -13,7 +13,7 @@ A Rust library, CLI, and Web UI for extracting structured data from relational d
 ## Installation
 
 ### Prerequisites
-- Rust 1.89+ (Edition 2024; install via [rustup](https://rustup.rs/))
+- Rust 1.100.1+ (Edition 2024; install via [rustup](https://rustup.rs/))
 - Access to a supported database (**SQL Server / Azure SQL**, **PostgreSQL**, **MySQL / MariaDB**, or **SQLite** — or use Docker for headless container runs)
 
 ### Pre-Built Binaries & Headless Container
@@ -21,11 +21,11 @@ A Rust library, CLI, and Web UI for extracting structured data from relational d
 Download pre-built binaries from [GitHub Releases](https://github.com/ArthurSteijn/rust-sql-extractor/releases), or pull the headless container image (compiled without the Web UI for Apache Airflow / Kubernetes pipelines):
 
 ```bash
-docker pull ghcr.io/arthursteijn/sql-extractor:0.3.0
-docker run --rm ghcr.io/arthursteijn/sql-extractor:0.3.0 --help
+docker pull ghcr.io/arthursteijn/sql-extractor:0.4.0
+docker run --rm ghcr.io/arthursteijn/sql-extractor:0.4.0 --help
 ```
 
-See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADLS Gen2 / OneLake container deployment guides.
+See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADLS Gen2 / OneLake container deployment guides, and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured **100M-row** Airflow benchmark comparisons (reaching **491,586 rows/s** with Tiberius `p=4` and **355,187 rows/s** with ADBC `p=4`).
 
 ### Install CLI from Source
 
@@ -129,8 +129,8 @@ sql-extractor extract --tables "SalesLT.Customer" --format csv --output ./export
 # List catalog tables for orchestrators (optionally filtered by schedule tag)
 sql-extractor tables --schedule hourly --format json
 
-# Extract catalog tables concurrently with read-only catalog state recovery
-sql-extractor extract --schedule hourly --concurrency 4 --no-catalog-save
+# Extract catalog tables concurrently with intra-table partitioning, Parquet rotation, and read-only catalog state recovery
+sql-extractor extract --schedule hourly --concurrency 4 --partitions 8 --target-file-size-mb 256 --no-catalog-save
 
 # Launch the web UI (alias: `ui`)
 sql-extractor start --port 8080
@@ -151,6 +151,14 @@ sql-extractor schedule --api --port 8080
 | `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
 | `--output`, `-o` | `./output` | Output directory for extracted data |
 | `--catalog-dir` | `./catalog` | Directory for persistent catalog state |
+
+### Extract Command Performance Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--concurrency` | `4` | Max concurrent tables extracted (`1..=64`) |
+| `--partitions` | `1` (`$SQL_EXTRACTOR_PARTITIONS`) | Parallel PK-range streams per large integer-PK table (`1..=32`) |
+| `--target-file-size-mb` | unset (`$SQL_EXTRACTOR_TARGET_FILE_SIZE_MB`) | Target Delta Parquet file size in MB for multi-file rotation (`0` disables) |
 
 ## Usage Examples & Documentation
 

@@ -59,6 +59,10 @@ pub struct ExtractionOptionsDto {
     pub track_deletes: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_reseed_on_gap: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_file_size_mb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partitions: Option<usize>,
 }
 
 impl ExtractionOptionsDto {
@@ -96,6 +100,24 @@ impl ExtractionOptionsDto {
         if let Some(auto_reseed_on_gap) = self.auto_reseed_on_gap {
             opts.auto_reseed_on_gap = auto_reseed_on_gap;
         }
+        if let Some(mb) = self.target_file_size_mb {
+            if mb > 4096 {
+                return Err(format!(
+                    "target_file_size_mb must be between 0 and 4096 (got {})",
+                    mb
+                ));
+            }
+            opts.target_file_size_mb = Some(mb);
+        }
+        if let Some(partitions) = self.partitions {
+            if !(1..=32).contains(&partitions) {
+                return Err(format!(
+                    "partitions must be between 1 and 32 (got {})",
+                    partitions
+                ));
+            }
+            opts.partitions = partitions;
+        }
 
         Ok(opts)
     }
@@ -106,6 +128,8 @@ impl ExtractionOptionsDto {
             && self.force_full.is_none()
             && self.track_deletes.is_none()
             && self.auto_reseed_on_gap.is_none()
+            && self.target_file_size_mb.is_none()
+            && self.partitions.is_none()
     }
 }
 
@@ -1066,6 +1090,7 @@ mod table_history_tests {
             force_full: Some(true),
             track_deletes: Some(true),
             auto_reseed_on_gap: Some(true),
+            ..Default::default()
         };
         assert!(!custom.is_empty());
         let custom_opts = custom.to_extraction_options().unwrap();
@@ -1107,5 +1132,49 @@ mod table_history_tests {
             .to_extraction_options()
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_extraction_options_dto_target_file_size_mb_validation() {
+        let ok_dto = ExtractionOptionsDto {
+            target_file_size_mb: Some(256),
+            ..Default::default()
+        };
+        let opts = ok_dto.to_extraction_options().unwrap();
+        assert_eq!(opts.target_file_size_mb, Some(256));
+
+        let disable_dto = ExtractionOptionsDto {
+            target_file_size_mb: Some(0),
+            ..Default::default()
+        };
+        let opts_disabled = disable_dto.to_extraction_options().unwrap();
+        assert_eq!(opts_disabled.target_file_size_bytes(), None);
+
+        let too_large = ExtractionOptionsDto {
+            target_file_size_mb: Some(5000),
+            ..Default::default()
+        };
+        assert!(too_large.to_extraction_options().is_err());
+    }
+
+    #[test]
+    fn test_extraction_options_dto_partitions_validation() {
+        let ok = ExtractionOptionsDto {
+            partitions: Some(8),
+            ..Default::default()
+        };
+        assert_eq!(ok.to_extraction_options().unwrap().partitions, 8);
+
+        let zero = ExtractionOptionsDto {
+            partitions: Some(0),
+            ..Default::default()
+        };
+        assert!(zero.to_extraction_options().is_err());
+
+        let too_high = ExtractionOptionsDto {
+            partitions: Some(33),
+            ..Default::default()
+        };
+        assert!(too_high.to_extraction_options().is_err());
     }
 }

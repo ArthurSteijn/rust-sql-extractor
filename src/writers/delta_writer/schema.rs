@@ -1,11 +1,13 @@
 use crate::types::{CellValue, ExtractedBatch};
 use anyhow::Result;
 use deltalake::arrow::array::{
-    Array, BinaryBuilder, BooleanBuilder, Decimal128Builder, Float64Builder, Int32Builder,
-    Int64Builder, StringBuilder,
+    Array, BinaryBuilder, BooleanBuilder, Decimal128Builder, FixedSizeBinaryArray, Float64Builder,
+    Int32Builder, Int64Builder, StringArray, StringBuilder,
 };
+use deltalake::arrow::compute::cast;
 use deltalake::arrow::datatypes::{DataType, Field, Schema};
 use deltalake::arrow::record_batch::RecordBatch;
+use deltalake::kernel::engine::arrow_conversion::TryIntoArrow;
 use deltalake::kernel::{DataType as DeltaDataType, PrimitiveType, StructType};
 use std::sync::Arc;
 
@@ -283,6 +285,94 @@ pub fn rows_to_record_batch(
     Ok(RecordBatch::try_new(schema, columns)?)
 }
 
+/// Format a 16-byte binary UUID slice as a canonical lowercase RFC 4122 string.
+fn format_uuid_bytes(bytes: &[u8]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+/// Normalize an incoming Arrow [`RecordBatch`] (e.g. from ADBC or Tiberius) so its schema,
+/// field metadata, column order, and physical Arrow types match `delta_schema` exactly.
+pub(crate) fn normalize_record_batch_for_delta(
+    batch: &RecordBatch,
+    delta_schema: &StructType,
+) -> Result<RecordBatch> {
+    let target_schema: Schema = delta_schema.try_into_arrow()?;
+    if batch.schema().as_ref() == &target_schema {
+        return Ok(batch.clone());
+    }
+
+    let source_schema = batch.schema();
+    let mut columns: Vec<Arc<dyn Array>> = Vec::with_capacity(target_schema.fields().len());
+
+    for target_field in target_schema.fields() {
+        let col_idx = source_schema.index_of(target_field.name()).map_err(|_| {
+            anyhow::anyhow!(
+                "RecordBatch missing column '{}' required by Delta table schema",
+                target_field.name()
+            )
+        })?;
+        let col = batch.column(col_idx);
+        let target_dt = target_field.data_type();
+
+        if col.data_type() == target_dt {
+            columns.push(col.clone());
+        } else if matches!(col.data_type(), DataType::FixedSizeBinary(16))
+            && matches!(target_dt, DataType::Utf8)
+        {
+            let fsb = col
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Expected FixedSizeBinaryArray for '{}'",
+                        target_field.name()
+                    )
+                })?;
+            let formatted: StringArray = (0..fsb.len())
+                .map(|i| {
+                    if fsb.is_null(i) {
+                        None
+                    } else {
+                        Some(format_uuid_bytes(fsb.value(i)))
+                    }
+                })
+                .collect();
+            columns.push(Arc::new(formatted));
+        } else {
+            let casted = cast(col, target_dt).map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to cast column '{}' from {:?} to {:?}: {}",
+                    target_field.name(),
+                    col.data_type(),
+                    target_dt,
+                    e
+                )
+            })?;
+            columns.push(casted);
+        }
+    }
+
+    Ok(RecordBatch::try_new(Arc::new(target_schema), columns)?)
+}
+
 /// Convert an [`ExtractedBatch`] to an Arrow [`RecordBatch`].
 pub fn batch_to_recordbatch(batch: &ExtractedBatch) -> Result<RecordBatch> {
     if batch.rows.is_empty() {
@@ -360,5 +450,101 @@ mod tests {
             sql_type_to_delta_type("blob"),
             DeltaDataType::Primitive(PrimitiveType::Binary)
         );
+    }
+
+    #[test]
+    fn test_normalize_record_batch_for_delta_strips_metadata_and_casts_uuid_and_types() {
+        use deltalake::arrow::datatypes::TimeUnit;
+        use deltalake::kernel::StructField;
+        use std::collections::HashMap;
+
+        let mut uuid_meta = HashMap::new();
+        uuid_meta.insert("MSSQL:type".to_string(), "UNIQUEIDENTIFIER".to_string());
+        uuid_meta.insert("ARROW:extension:name".to_string(), "arrow.uuid".to_string());
+        let mut int_meta = HashMap::new();
+        int_meta.insert("MSSQL:type".to_string(), "INT".to_string());
+
+        let src_schema = Arc::new(Schema::new(vec![
+            Field::new("CustomerID", DataType::Int32, false).with_metadata(int_meta),
+            Field::new("rowguid", DataType::FixedSizeBinary(16), false).with_metadata(uuid_meta),
+            Field::new(
+                "OrderDate",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("UnitPrice", DataType::Decimal128(19, 4), true),
+        ]));
+
+        let uuid_bytes: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ];
+        let mut price_builder =
+            Decimal128Builder::new().with_data_type(DataType::Decimal128(19, 4));
+        price_builder.append_value(123_4500);
+        let src_batch = RecordBatch::try_new(
+            src_schema,
+            vec![
+                Arc::new(deltalake::arrow::array::Int32Array::from(vec![42])),
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_iter(std::iter::once(uuid_bytes.as_slice()))
+                        .unwrap(),
+                ),
+                Arc::new(
+                    deltalake::arrow::array::TimestampMicrosecondArray::from(vec![Some(
+                        1_700_000_000_000_000i64,
+                    )])
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(price_builder.finish()),
+            ],
+        )
+        .unwrap();
+
+        // Case 1: Delta table expects Binary for FixedSizeBinary(16) and strips field metadata
+        let delta_binary = StructType::try_new(vec![
+            StructField::new("CustomerID", DeltaDataType::INTEGER, false),
+            StructField::new("rowguid", DeltaDataType::BINARY, false),
+            StructField::new("OrderDate", DeltaDataType::TIMESTAMP, true),
+            StructField::new(
+                "UnitPrice",
+                DeltaDataType::Primitive(PrimitiveType::decimal(19, 4).unwrap()),
+                true,
+            ),
+        ])
+        .unwrap();
+        let norm1 = normalize_record_batch_for_delta(&src_batch, &delta_binary).unwrap();
+        assert!(norm1.schema().field(0).metadata().is_empty());
+        assert!(norm1.schema().field(1).metadata().is_empty());
+        assert_eq!(norm1.schema().field(1).data_type(), &DataType::Binary);
+
+        // Case 2: Partitioned schema expects Int64, Utf8 UUID string, Utf8 timestamp, Decimal128(38,10)
+        let delta_part = StructType::try_new(vec![
+            StructField::new("CustomerID", DeltaDataType::LONG, true),
+            StructField::new("rowguid", DeltaDataType::STRING, true),
+            StructField::new("OrderDate", DeltaDataType::STRING, true),
+            StructField::new(
+                "UnitPrice",
+                DeltaDataType::Primitive(
+                    PrimitiveType::decimal(DECIMAL_PRECISION, DECIMAL_SCALE as u8).unwrap(),
+                ),
+                true,
+            ),
+        ])
+        .unwrap();
+        let norm2 = normalize_record_batch_for_delta(&src_batch, &delta_part).unwrap();
+        assert_eq!(norm2.schema().field(0).data_type(), &DataType::Int64);
+        assert_eq!(norm2.schema().field(1).data_type(), &DataType::Utf8);
+        assert_eq!(norm2.schema().field(2).data_type(), &DataType::Utf8);
+        assert_eq!(
+            norm2.schema().field(3).data_type(),
+            &DataType::Decimal128(DECIMAL_PRECISION, DECIMAL_SCALE)
+        );
+        let guid_arr = norm2
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(guid_arr.value(0), "01234567-89ab-cdef-0123-456789abcdef");
     }
 }

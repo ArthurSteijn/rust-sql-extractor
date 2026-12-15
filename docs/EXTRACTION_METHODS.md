@@ -115,12 +115,12 @@ Best for: Initial loads and recovery scenarios
 - **Fallback** (when watermark has no state)
 - **Recovery** (data corruption/missing changes)
 
-### Row Hashing (Hash-based Merge)
+### Row Hashing (Incremental Hash-Diff Merge)
 
 When **Enable Row Hashing** is turned on for a Full Extract table:
 - Adds a `_hash` column (SHA256) to each row
-- Uses `MergeDeltaWriter` to upsert based on primary key + hash comparison
-- Only rows with changed hash values are updated
+- On baseline creation, streams all batches into a single `RecordBatchWriter` commit
+- On subsequent runs, `MergeDeltaWriter` loads existing `(PK..., _hash)` values via DataFusion, skips all unchanged rows (writing zero Parquet files if nothing changed), and commits only changed/inserted rows (and deleted PKs when `--track-deletes` is enabled)
 
 **⚠️ Requirements for Row Hashing:**
 1. **Primary Key Required** — Table must have primary key columns defined
@@ -136,7 +136,7 @@ When **Enable Row Hashing** is turned on for a Full Extract table:
 - **Column ordering:** Columns are sorted lexicographically by name so query column order changes do not invalidate hashes.
 - **Excluded columns:** Internal/metadata columns starting with `__` (e.g., CDC `__$*`), `_hash`, and `SYS_CHANGE_OPERATION` are skipped.
 - **Collision-resistant encoding:** Each cell is hashed as `<column_name>=<type_tag><value>\x1f` (unit separator `0x1F`) using explicit runtime type tags: `N` (Null), `B` (Bool, 1 byte), `I` (Int64, little-endian bytes), `F` (Float64, little-endian bytes), `D` (Decimal string), `S` (UTF-8 string), and `X` (raw bytes). This guarantees `Int64(1)`, `Str("1")`, `Null`, `""`, and shifted column boundaries never collide.
-- **ADBC note:** When row hashing is enabled on a table, extraction uses the typed-row hashing path rather than ADBC's zero-JSON Arrow `RecordBatch` fast path.
+- **Arrow streaming note:** Native `TiberiusConnector` (`mssql`) and `AdbcConnector` (`adbc`) stream Apache Arrow `RecordBatch`es directly into `DeltaWriter` for Full and Watermark extractions without intermediate `TypedRow`/`CellValue` allocations. When row hashing is enabled on a table, extraction uses the typed-row hashing path.
 
 ---
 

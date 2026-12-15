@@ -189,6 +189,9 @@ pub mod mock {
 #[cfg(feature = "mssql")]
 pub mod tiberius_connector;
 
+#[cfg(all(feature = "mssql", any(feature = "delta", feature = "adbc")))]
+pub mod tiberius_arrow;
+
 #[cfg(feature = "postgres")]
 pub mod postgres_connector;
 
