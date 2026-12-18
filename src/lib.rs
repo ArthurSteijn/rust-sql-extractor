@@ -6,12 +6,14 @@
 
 #![allow(clippy::double_must_use)]
 
+pub mod azure_storage;
 pub mod catalog;
 pub mod connectors;
 #[cfg(feature = "delta")]
 pub mod data_extractor;
 pub mod extraction_advisor;
 pub mod filter;
+pub mod logging;
 pub mod metadata_extractor;
 pub mod schedule;
 pub mod storage_io;
@@ -24,6 +26,7 @@ pub use connectors::*;
 pub use data_extractor::*;
 pub use extraction_advisor::*;
 pub use filter::*;
+pub use logging::*;
 pub use metadata_extractor::*;
 pub use schedule::*;
 pub use storage_io::*;

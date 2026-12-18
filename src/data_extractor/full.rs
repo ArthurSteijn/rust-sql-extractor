@@ -47,7 +47,8 @@ impl<'a> DataExtractor<'a> {
 
         let mut writer =
             DeltaWriter::new_with_storage_options(&table_path, self.storage_options.clone())
-                .with_target_file_size(options.target_file_size_bytes());
+                .with_target_file_size(options.target_file_size_bytes())
+                .with_parquet_compression(options.parquet_compression);
 
         let query =
             dialect.build_select_all_query(&advice.schema, &advice.table, Some(&compiled_where))?;
@@ -140,7 +141,8 @@ impl<'a> DataExtractor<'a> {
 
         let mut writer =
             DeltaWriter::new_with_storage_options(table_path, self.storage_options.clone())
-                .with_target_file_size(options.target_file_size_bytes());
+                .with_target_file_size(options.target_file_size_bytes())
+                .with_parquet_compression(options.parquet_compression);
 
         let query = dialect.build_select_all_query(&advice.schema, &advice.table, None)?;
 

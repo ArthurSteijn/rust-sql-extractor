@@ -69,6 +69,9 @@ jobs:
           cargo check --features delta --target-dir /tmp/matrix-target
           cargo check --features adbc --target-dir /tmp/matrix-target
           cargo check --features adbc,delta --target-dir /tmp/matrix-target
+          cargo check --features azure-logs --target-dir /tmp/matrix-target
+          cargo check --features azure-storage-logs --target-dir /tmp/matrix-target
+          cargo check --features azure-logs,azure-storage-logs --target-dir /tmp/matrix-target
           rm -rf /tmp/matrix-target
 
       - name: Build

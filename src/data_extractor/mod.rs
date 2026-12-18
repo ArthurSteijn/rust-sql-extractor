@@ -88,6 +88,8 @@ pub struct ExtractionOptions {
     pub target_file_size_mb: Option<u64>,
     /// Number of parallel PK range partitions for full table extraction (defaults to 1)
     pub partitions: usize,
+    /// Parquet column compression codec used by Delta Lake writers (defaults to `zstd(3)`)
+    pub parquet_compression: crate::writers::ParquetCompression,
 }
 
 impl ExtractionOptions {
@@ -110,6 +112,7 @@ impl Default for ExtractionOptions {
             auto_reseed_on_gap: false,
             target_file_size_mb: None,
             partitions: 1,
+            parquet_compression: crate::writers::ParquetCompression::default(),
         }
     }
 }
@@ -414,6 +417,7 @@ impl<'a> DataExtractor<'a> {
                 self.storage_options.clone(),
             )
             .with_target_file_size(options.target_file_size_bytes())
+            .with_parquet_compression(options.parquet_compression)
             .with_track_deletes(options.track_deletes);
             return self
                 .extract_full_with_hash_merge(advice, options, &mut writer, &table_path, total_rows)
@@ -437,7 +441,8 @@ impl<'a> DataExtractor<'a> {
                         "__$operation",
                         self.storage_options.clone(),
                     )
-                    .with_target_file_size(options.target_file_size_bytes());
+                    .with_target_file_size(options.target_file_size_bytes())
+                    .with_parquet_compression(options.parquet_compression);
                     self.extract_cdc_incremental(
                         advice,
                         capture_instance,
@@ -453,7 +458,8 @@ impl<'a> DataExtractor<'a> {
                         &table_path,
                         self.storage_options.clone(),
                     )
-                    .with_target_file_size(options.target_file_size_bytes());
+                    .with_target_file_size(options.target_file_size_bytes())
+                    .with_parquet_compression(options.parquet_compression);
                     self.extract_cdc_incremental(
                         advice,
                         capture_instance,
@@ -482,7 +488,8 @@ impl<'a> DataExtractor<'a> {
                         "SYS_CHANGE_OPERATION",
                         self.storage_options.clone(),
                     )
-                    .with_target_file_size(options.target_file_size_bytes());
+                    .with_target_file_size(options.target_file_size_bytes())
+                    .with_parquet_compression(options.parquet_compression);
                     self.extract_change_tracking_incremental(
                         advice,
                         state,
@@ -497,7 +504,8 @@ impl<'a> DataExtractor<'a> {
                         &table_path,
                         self.storage_options.clone(),
                     )
-                    .with_target_file_size(options.target_file_size_bytes());
+                    .with_target_file_size(options.target_file_size_bytes())
+                    .with_parquet_compression(options.parquet_compression);
                     self.extract_change_tracking_incremental(
                         advice,
                         state,
@@ -526,7 +534,8 @@ impl<'a> DataExtractor<'a> {
                         &table_path,
                         self.storage_options.clone(),
                     )
-                    .with_target_file_size(options.target_file_size_bytes());
+                    .with_target_file_size(options.target_file_size_bytes())
+                    .with_parquet_compression(options.parquet_compression);
                     self.extract_watermark(
                         advice,
                         column,
@@ -545,7 +554,8 @@ impl<'a> DataExtractor<'a> {
                     &table_path,
                     self.storage_options.clone(),
                 )
-                .with_target_file_size(options.target_file_size_bytes());
+                .with_target_file_size(options.target_file_size_bytes())
+                .with_parquet_compression(options.parquet_compression);
                 self.extract_full(advice, options, &mut writer, &table_path, total_rows)
                     .await
             }

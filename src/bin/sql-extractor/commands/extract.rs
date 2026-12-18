@@ -2,6 +2,9 @@ use anyhow::{Result, bail};
 use futures::StreamExt;
 use rust_sql_extractor::Catalog;
 use rust_sql_extractor::connectors::Connector;
+use rust_sql_extractor::logging::summary::{
+    RunStatus, RunSummary, TableSummary, write_run_summary_to_target,
+};
 use rust_sql_extractor::writers::{CsvWriter, JsonLinesWriter, Writer};
 use std::collections::HashMap;
 use std::path::Path;
@@ -31,6 +34,7 @@ pub struct RunOptions {
     pub save_catalog: bool,
     pub target_file_size_mb: Option<u64>,
     pub partitions: usize,
+    pub parquet_compression: rust_sql_extractor::ParquetCompression,
 }
 
 /// Result of resolving `--tables` / `--schedule` against the catalog.
@@ -144,8 +148,16 @@ pub async fn run(
     format: &str,
     output_dir: &str,
     catalog_dir: &Path,
+    run_id: &str,
+    summary_file: Option<&str>,
 ) -> Result<()> {
-    info!("Connecting to database...");
+    let started_at = chrono::Utc::now();
+    let run_started = std::time::Instant::now();
+    info!(
+        event_name = "RunStarted",
+        run_id = %run_id,
+        "Connecting to database..."
+    );
     let connector = create_connector(connection, connector_kind, adbc_driver)?;
 
     let is_remote = output_dir.contains("://");
@@ -164,6 +176,7 @@ pub async fn run(
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(
+                run_id = %run_id,
                 "Could not load catalog at {}: {:#}",
                 catalog_dir.display(),
                 e
@@ -179,6 +192,9 @@ pub async fn run(
         );
     }
     info!(
+        run_id = %run_id,
+        catalog_tables = selection.entries.len() as u64,
+        unknown_tables = selection.unknown.len() as u64,
         "Extracting {} catalog table(s){}",
         selection.entries.len(),
         if selection.unknown.is_empty() {
@@ -188,12 +204,13 @@ pub async fn run(
         }
     );
 
-    let run_started = std::time::Instant::now();
+    let mut table_summaries: Vec<TableSummary> = Vec::new();
     let mut total_tables = 0usize;
     let mut total_rows = 0usize;
     let mut has_errors = false;
+
     if !selection.entries.is_empty() {
-        match extract_from_catalog(
+        let (summaries, cat_errors) = extract_from_catalog(
             connector.clone(),
             &mut catalog,
             selection.entries,
@@ -202,45 +219,101 @@ pub async fn run(
             format,
             output_dir,
             storage_options.clone(),
+            run_id,
         )
-        .await
-        {
-            Ok((tables_ok, rows_ok)) => {
-                total_tables += tables_ok;
-                total_rows += rows_ok;
+        .await;
+        for s in summaries {
+            if s.status == RunStatus::Succeeded {
+                total_tables += 1;
+                total_rows += s.rows_extracted;
             }
-            Err(e) => {
-                eprintln!("{:#}", e);
-                has_errors = true;
-            }
+            table_summaries.push(s);
         }
+        has_errors |= cat_errors;
     }
 
     for table in &selection.unknown {
         tracing::warn!(
+            run_id = %run_id,
+            table = %table,
             "{} is not in the catalog; performing a plain full extract (no incremental state)",
             table
         );
-        match extract_table(
+        let summary = extract_table_with_summary(
             connector.as_ref(),
             table,
+            "FullExtract".to_string(),
             batch_size,
             format,
             output_dir,
             &storage_options,
-            run_opts.target_file_size_mb,
+            run_opts,
+            run_id,
         )
-        .await
-        {
-            Ok(rows) => {
-                total_tables += 1;
-                total_rows += rows;
-            }
-            Err(e) => {
-                eprintln!("  {} extraction failed: {:#}", table, e);
-                has_errors = true;
-            }
+        .await;
+        if summary.status == RunStatus::Succeeded {
+            total_tables += 1;
+            total_rows += summary.rows_extracted;
+        } else {
+            has_errors = true;
         }
+        table_summaries.push(summary);
+    }
+
+    let total_duration_ms = run_started.elapsed().as_millis() as u64;
+    let total_rps = TableSummary::compute_rows_per_sec(total_rows, total_duration_ms);
+    let tables_failed = table_summaries
+        .iter()
+        .filter(|t| t.status == RunStatus::Failed)
+        .count();
+    let run_summary = RunSummary {
+        run_id: run_id.to_string(),
+        status: if has_errors {
+            RunStatus::Failed
+        } else {
+            RunStatus::Succeeded
+        },
+        connector: format!("{:?}", connector_kind).to_ascii_lowercase(),
+        format: format.to_string(),
+        output_dir: output_dir.to_string(),
+        started_at,
+        completed_at: chrono::Utc::now(),
+        duration_ms: total_duration_ms,
+        tables_succeeded: total_tables,
+        tables_failed,
+        total_rows,
+        rows_per_sec: total_rps,
+        tables: table_summaries,
+    };
+
+    if has_errors {
+        tracing::error!(
+            event_name = "RunFailed",
+            run_id = %run_id,
+            tables_succeeded = total_tables as u64,
+            tables_failed = tables_failed as u64,
+            duration_ms = total_duration_ms,
+            "Extraction failed for {} table(s)",
+            tables_failed
+        );
+    }
+
+    if let Some(summary_path) = summary_file {
+        let summary_opts =
+            match rust_sql_extractor::azure_storage::detect_azure_target(summary_path) {
+                Some(target) => {
+                    if rust_sql_extractor::azure_storage::detect_azure_target(output_dir)
+                        == Some(target)
+                        && !storage_options.is_empty()
+                    {
+                        storage_options.clone()
+                    } else {
+                        build_storage_options(summary_path).await
+                    }
+                }
+                None => HashMap::new(),
+            };
+        write_run_summary_to_target(summary_path, &run_summary, &summary_opts).await?;
     }
 
     if has_errors {
@@ -248,8 +321,16 @@ pub async fn run(
     }
     let summary = format_extraction_summary(total_rows, run_started.elapsed());
     info!(
+        event_name = "RunCompleted",
+        run_id = %run_id,
+        tables = total_tables as u64,
+        rows = total_rows as u64,
+        duration_ms = total_duration_ms,
+        rows_per_sec = total_rps,
         "Extraction complete: {} table(s), {}. Output: {}",
-        total_tables, summary, output_dir
+        total_tables,
+        summary,
+        output_dir
     );
     println!(
         "Extraction complete: {} table(s), {}. Output: {}",
@@ -258,183 +339,11 @@ pub async fn run(
     Ok(())
 }
 
-/// Kind of Azure storage destination detected from the output URI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AzureTarget {
-    /// Microsoft Fabric OneLake (`onelake.dfs.fabric.microsoft.com`)
-    OneLake,
-    /// Azure Data Lake Storage Gen2 / Blob (`abfss://`, `az://`, `*.dfs.core.windows.net`)
-    Adls,
-}
+#[cfg(feature = "ui")]
+pub use rust_sql_extractor::azure_storage::acquire_az_token;
+use rust_sql_extractor::azure_storage::build_storage_options;
 
-/// Credential source resolved from the environment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AzureCredential {
-    BearerToken,
-    ServicePrincipal,
-    AccountKey,
-    SasToken,
-    WorkloadIdentity,
-    /// Nothing explicit configured: try az CLI (unless disabled), then managed identity.
-    Default,
-}
-
-/// Detect whether `output_dir` points at OneLake or ADLS.
-pub fn detect_azure_target(output_dir: &str) -> Option<AzureTarget> {
-    let lower = output_dir.trim().to_ascii_lowercase();
-    if lower.contains("onelake.dfs.fabric.microsoft.com")
-        || lower.contains("onelake.blob.fabric.microsoft.com")
-    {
-        return Some(AzureTarget::OneLake);
-    }
-    let scheme_adls = ["abfss://", "abfs://", "az://", "adl://", "azure://"]
-        .iter()
-        .any(|s| lower.starts_with(s));
-    let host_adls = lower.starts_with("https://")
-        && (lower.contains(".dfs.core.windows.net") || lower.contains(".blob.core.windows.net"));
-    (scheme_adls || host_adls).then_some(AzureTarget::Adls)
-}
-
-/// Build Delta/object_store storage options for Azure destinations from
-/// environment variables. Pure function (env lookup injected) for testability.
-///
-/// Precedence:
-/// 1. `AZURE_STORAGE_TOKEN` / `ONELAKE_BEARER_TOKEN` (bearer token)
-/// 2. `AZURE_CLIENT_ID` + `AZURE_CLIENT_SECRET` + `AZURE_TENANT_ID` (service principal)
-/// 3. `AZURE_STORAGE_ACCOUNT_KEY` (ADLS only)
-/// 4. `AZURE_STORAGE_SAS_TOKEN` (ADLS only)
-/// 5. `AZURE_FEDERATED_TOKEN_FILE` + client/tenant id (AKS workload identity)
-/// 6. Default: az CLI / managed identity (optionally user-assigned via `AZURE_CLIENT_ID`)
-pub fn storage_options_from_env(
-    target: AzureTarget,
-    env: &dyn Fn(&str) -> Option<String>,
-) -> (HashMap<String, String>, AzureCredential) {
-    let get = |k: &str| {
-        env(k)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
-    let mut opts = HashMap::new();
-    if target == AzureTarget::OneLake {
-        opts.insert("use_fabric_endpoint".to_string(), "true".to_string());
-        opts.insert("azure_use_fabric_endpoint".to_string(), "true".to_string());
-    }
-
-    if let Some(token) = get("AZURE_STORAGE_TOKEN").or_else(|| get("ONELAKE_BEARER_TOKEN")) {
-        opts.insert("bearer_token".to_string(), token);
-        return (opts, AzureCredential::BearerToken);
-    }
-
-    let client_id = get("AZURE_CLIENT_ID");
-    let tenant_id = get("AZURE_TENANT_ID");
-    if let (Some(cid), Some(secret), Some(tid)) = (
-        client_id.clone(),
-        get("AZURE_CLIENT_SECRET"),
-        tenant_id.clone(),
-    ) {
-        opts.insert("azure_client_id".to_string(), cid);
-        opts.insert("azure_client_secret".to_string(), secret);
-        opts.insert("azure_tenant_id".to_string(), tid);
-        return (opts, AzureCredential::ServicePrincipal);
-    }
-
-    if target == AzureTarget::Adls {
-        if let Some(key) = get("AZURE_STORAGE_ACCOUNT_KEY") {
-            opts.insert("azure_storage_account_key".to_string(), key);
-            return (opts, AzureCredential::AccountKey);
-        }
-        if let Some(sas) = get("AZURE_STORAGE_SAS_TOKEN") {
-            opts.insert("azure_storage_sas_token".to_string(), sas);
-            return (opts, AzureCredential::SasToken);
-        }
-    }
-
-    if let (Some(file), Some(cid), Some(tid)) = (
-        get("AZURE_FEDERATED_TOKEN_FILE"),
-        client_id.clone(),
-        tenant_id,
-    ) {
-        opts.insert("azure_federated_token_file".to_string(), file);
-        opts.insert("azure_client_id".to_string(), cid);
-        opts.insert("azure_tenant_id".to_string(), tid);
-        return (opts, AzureCredential::WorkloadIdentity);
-    }
-
-    // User-assigned managed identity
-    if let Some(cid) = client_id {
-        opts.insert("azure_client_id".to_string(), cid);
-    }
-    (opts, AzureCredential::Default)
-}
-
-/// Detect cloud destination and build appropriate storage options.
-///
-/// When no explicit credential is configured, the az CLI is tried unless
-/// `SQL_EXTRACTOR_AZURE_AUTH=managed-identity`; otherwise the object store
-/// falls back to the Azure managed identity endpoint (IMDS).
-pub(crate) async fn build_storage_options(output_dir: &str) -> HashMap<String, String> {
-    let Some(target) = detect_azure_target(output_dir) else {
-        return HashMap::new();
-    };
-    let (mut opts, cred) = storage_options_from_env(target, &|k| std::env::var(k).ok());
-    info!(
-        "Azure destination {:?}: using {:?} credentials",
-        target, cred
-    );
-
-    if cred == AzureCredential::Default {
-        let mode = std::env::var("SQL_EXTRACTOR_AZURE_AUTH")
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if mode != "managed-identity" {
-            match acquire_az_token().await {
-                Ok(t) => {
-                    info!("Bearer token acquired from az CLI");
-                    opts.insert("bearer_token".to_string(), t);
-                }
-                Err(e) if mode == "az-cli" => {
-                    tracing::error!("az CLI authentication required but failed: {}", e);
-                }
-                Err(e) => {
-                    info!(
-                        "az CLI unavailable ({}); falling back to managed identity",
-                        e
-                    );
-                }
-            }
-        }
-    }
-    opts
-}
-
-/// Acquire an Azure storage-scoped bearer token via `az account get-access-token`.
-pub async fn acquire_az_token() -> Result<String> {
-    let output = tokio::process::Command::new("az")
-        .args([
-            "account",
-            "get-access-token",
-            "--resource",
-            "https://storage.azure.com/",
-            "--query",
-            "accessToken",
-            "-o",
-            "tsv",
-        ])
-        .output()
-        .await?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("az CLI error: {}", stderr.trim());
-    }
-
-    let token = String::from_utf8(output.stdout)?.trim().to_string();
-    if token.is_empty() {
-        bail!("az CLI returned an empty token — are you logged in? Run `az login`.");
-    }
-    Ok(token)
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn extract_table(
     connector: &dyn Connector,
     table: &str,
@@ -443,6 +352,7 @@ async fn extract_table(
     output_dir: &str,
     _storage_options: &HashMap<String, String>,
     _target_file_size_mb: Option<u64>,
+    _parquet_compression: rust_sql_extractor::ParquetCompression,
 ) -> Result<usize> {
     let started = std::time::Instant::now();
     let safe_name = table.replace('.', "/");
@@ -485,7 +395,8 @@ async fn extract_table(
                 .map(|mb| mb.saturating_mul(1024 * 1024));
             let mut writer =
                 DeltaWriter::new_with_storage_options(&table_dir, _storage_options.clone())
-                    .with_target_file_size(target_bytes);
+                    .with_target_file_size(target_bytes)
+                    .with_parquet_compression(_parquet_compression);
             let total_rows = if let Some(mut arrow_stream) =
                 connector.extract_table_record_batches(table, batch_size)
             {
@@ -560,6 +471,122 @@ async fn extract_to_writer(
     Ok(total_rows)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn extract_table_with_summary(
+    connector: &dyn Connector,
+    table: &str,
+    strategy: String,
+    batch_size: usize,
+    format: &str,
+    output_dir: &str,
+    storage_options: &HashMap<String, String>,
+    run_opts: RunOptions,
+    run_id: &str,
+) -> TableSummary {
+    let t_started = std::time::Instant::now();
+    match extract_table(
+        connector,
+        table,
+        batch_size,
+        format,
+        output_dir,
+        storage_options,
+        run_opts.target_file_size_mb,
+        run_opts.parquet_compression,
+    )
+    .await
+    {
+        Ok(rows) => {
+            let dur_ms = t_started.elapsed().as_millis() as u64;
+            let rps = TableSummary::compute_rows_per_sec(rows, dur_ms);
+            tracing::info!(
+                event_name = "TableExtracted",
+                run_id = %run_id,
+                table = %table,
+                strategy = %strategy,
+                rows = rows as u64,
+                duration_ms = dur_ms,
+                rows_per_sec = rps,
+                "{}: {} rows in {:.2}s ({} rows/s)",
+                table,
+                rows,
+                t_started.elapsed().as_secs_f64(),
+                rps
+            );
+            TableSummary {
+                table: table.to_string(),
+                strategy,
+                rows_extracted: rows,
+                duration_ms: dur_ms,
+                rows_per_sec: rps,
+                status: RunStatus::Succeeded,
+                error: None,
+            }
+        }
+        Err(e) => {
+            let dur_ms = t_started.elapsed().as_millis() as u64;
+            let err_msg = format!("{:#}", e);
+            tracing::error!(
+                event_name = "TableExtractFailed",
+                run_id = %run_id,
+                table = %table,
+                strategy = %strategy,
+                duration_ms = dur_ms,
+                error = %err_msg,
+                "  {} extraction failed: {}",
+                table,
+                err_msg
+            );
+            eprintln!("  {} extraction failed: {}", table, err_msg);
+            TableSummary {
+                table: table.to_string(),
+                strategy,
+                rows_extracted: 0,
+                duration_ms: dur_ms,
+                rows_per_sec: 0,
+                status: RunStatus::Failed,
+                error: Some(err_msg),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn extract_catalog_sequential(
+    connector: &dyn Connector,
+    entries: &[rust_sql_extractor::CatalogEntry],
+    batch_size: usize,
+    run_opts: RunOptions,
+    format: &str,
+    output_dir: &str,
+    storage_options: &HashMap<String, String>,
+    run_id: &str,
+) -> (Vec<TableSummary>, bool) {
+    let mut summaries = Vec::with_capacity(entries.len());
+    let mut has_errors = false;
+    for entry in entries {
+        let table = entry.full_name();
+        let strategy = format!("{:?}", entry.strategy);
+        let summary = extract_table_with_summary(
+            connector,
+            &table,
+            strategy,
+            batch_size,
+            format,
+            output_dir,
+            storage_options,
+            run_opts,
+            run_id,
+        )
+        .await;
+        if summary.status == RunStatus::Failed {
+            has_errors = true;
+        }
+        summaries.push(summary);
+    }
+    (summaries, has_errors)
+}
+
 #[cfg(feature = "delta")]
 #[allow(clippy::too_many_arguments)]
 async fn extract_from_catalog(
@@ -571,14 +598,14 @@ async fn extract_from_catalog(
     format: &str,
     output_dir: &str,
     storage_options: HashMap<String, String>,
-) -> Result<(usize, usize)> {
-    let mut tables_ok = 0usize;
-    let mut total_rows = 0usize;
-
+    run_id: &str,
+) -> (Vec<TableSummary>, bool) {
     // For delta format, use DataExtractor for proper strategy-based extraction
     if format == "delta" {
         use futures::stream::{self, StreamExt};
 
+        let mut summaries = Vec::with_capacity(entries.len());
+        let mut has_errors = false;
         let extractor = Arc::new(
             DataExtractor::new(connector.as_ref(), output_dir)
                 .with_storage_options(storage_options.clone()),
@@ -591,16 +618,23 @@ async fn extract_from_catalog(
             auto_reseed_on_gap: run_opts.auto_reseed_on_gap,
             target_file_size_mb: run_opts.target_file_size_mb,
             partitions: run_opts.partitions.max(1),
+            parquet_compression: run_opts.parquet_compression,
         };
 
         let mut results = stream::iter(entries)
             .map(|entry| {
                 let opts = options.clone();
                 let ext = extractor.clone();
+                let rid = run_id.to_string();
                 async move {
                     info!(
+                        run_id = %rid,
+                        table = %entry.full_name(),
+                        strategy = ?entry.strategy,
                         "Extracting {}.{} using {:?} strategy",
-                        entry.schema, entry.table, entry.strategy
+                        entry.schema,
+                        entry.table,
+                        entry.strategy
                     );
                     let started = std::time::Instant::now();
                     let result = ext.extract_from_catalog(&entry, &opts).await;
@@ -611,14 +645,27 @@ async fn extract_from_catalog(
 
         // Checkpoint each table's state as soon as it completes so a crash
         // or Airflow task kill mid-run does not lose finished tables.
-        let mut has_errors = false;
         while let Some((entry, result, elapsed)) = results.next().await {
+            let table_name = entry.full_name();
+            let strategy_str = format!("{:?}", entry.strategy);
+            let dur_ms = elapsed.as_millis() as u64;
             match result {
                 Ok(res) => {
-                    tables_ok += 1;
-                    total_rows += res.rows_extracted;
+                    let rps = TableSummary::compute_rows_per_sec(res.rows_extracted, dur_ms);
                     let summary = format_extraction_summary(res.rows_extracted, elapsed);
-                    info!("{}.{}: {} extracted", entry.schema, entry.table, summary);
+                    info!(
+                        event_name = "TableExtracted",
+                        run_id = %run_id,
+                        table = %table_name,
+                        strategy = %strategy_str,
+                        rows = res.rows_extracted as u64,
+                        duration_ms = dur_ms,
+                        rows_per_sec = rps,
+                        "{}.{}: {} extracted",
+                        entry.schema,
+                        entry.table,
+                        summary
+                    );
                     println!("  {}.{}: {} extracted", entry.schema, entry.table, summary);
                     if run_opts.save_catalog {
                         if let Err(e) = catalog
@@ -631,6 +678,8 @@ async fn extract_from_catalog(
                         {
                             // Delta log still holds the committed state; warn only.
                             tracing::warn!(
+                                run_id = %run_id,
+                                table = %table_name,
                                 "Failed to checkpoint catalog state for {}.{}: {:#}",
                                 entry.schema,
                                 entry.table,
@@ -644,54 +693,64 @@ async fn extract_from_catalog(
                             res.state.strategy_state,
                         );
                     }
+                    summaries.push(TableSummary {
+                        table: table_name,
+                        strategy: strategy_str,
+                        rows_extracted: res.rows_extracted,
+                        duration_ms: dur_ms,
+                        rows_per_sec: rps,
+                        status: RunStatus::Succeeded,
+                        error: None,
+                    });
                 }
                 Err(e) => {
+                    let err_msg = format!("{:#}", e);
+                    tracing::error!(
+                        event_name = "TableExtractFailed",
+                        run_id = %run_id,
+                        table = %table_name,
+                        strategy = %strategy_str,
+                        duration_ms = dur_ms,
+                        error = %err_msg,
+                        "  {}.{} extraction failed: {}",
+                        entry.schema,
+                        entry.table,
+                        err_msg
+                    );
                     eprintln!(
-                        "  {}.{} extraction failed: {:#}",
-                        entry.schema, entry.table, e
+                        "  {}.{} extraction failed: {}",
+                        entry.schema, entry.table, err_msg
                     );
                     has_errors = true;
+                    summaries.push(TableSummary {
+                        table: table_name,
+                        strategy: strategy_str,
+                        rows_extracted: 0,
+                        duration_ms: dur_ms,
+                        rows_per_sec: 0,
+                        status: RunStatus::Failed,
+                        error: Some(err_msg),
+                    });
                 }
             }
         }
 
-        if has_errors {
-            anyhow::bail!("One or more catalog tables failed to extract.");
-        }
+        (summaries, has_errors)
     } else {
         // For other formats, use simple extraction (sequential — writer objects aren't shared)
         let _ = catalog;
-        let mut has_errors = false;
-        for entry in &entries {
-            let table = entry.full_name();
-            match extract_table(
-                connector.as_ref(),
-                &table,
-                batch_size,
-                format,
-                output_dir,
-                &storage_options,
-                run_opts.target_file_size_mb,
-            )
-            .await
-            {
-                Ok(rows) => {
-                    tables_ok += 1;
-                    total_rows += rows;
-                }
-                Err(e) => {
-                    eprintln!("  {} extraction failed: {:#}", table, e);
-                    has_errors = true;
-                }
-            }
-        }
-
-        if has_errors {
-            anyhow::bail!("One or more catalog tables failed to extract.");
-        }
+        extract_catalog_sequential(
+            connector.as_ref(),
+            &entries,
+            batch_size,
+            run_opts,
+            format,
+            output_dir,
+            &storage_options,
+            run_id,
+        )
+        .await
     }
-
-    Ok((tables_ok, total_rows))
 }
 
 #[cfg(not(feature = "delta"))]
@@ -701,28 +760,23 @@ async fn extract_from_catalog(
     _catalog: &mut Catalog,
     entries: Vec<rust_sql_extractor::CatalogEntry>,
     batch_size: usize,
-    _run_opts: RunOptions,
+    run_opts: RunOptions,
     format: &str,
     output_dir: &str,
     storage_options: HashMap<String, String>,
-) -> Result<(usize, usize)> {
-    let mut tables_ok = 0usize;
-    let mut total_rows = 0usize;
-    for entry in &entries {
-        let rows = extract_table(
-            connector.as_ref(),
-            &entry.full_name(),
-            batch_size,
-            format,
-            output_dir,
-            &storage_options,
-            _run_opts.target_file_size_mb,
-        )
-        .await?;
-        tables_ok += 1;
-        total_rows += rows;
-    }
-    Ok((tables_ok, total_rows))
+    run_id: &str,
+) -> (Vec<TableSummary>, bool) {
+    extract_catalog_sequential(
+        connector.as_ref(),
+        &entries,
+        batch_size,
+        run_opts,
+        format,
+        output_dir,
+        &storage_options,
+        run_id,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -730,106 +784,6 @@ mod tests {
     use super::*;
     use rust_sql_extractor::CatalogEntry;
     use rust_sql_extractor::extraction_advisor::ExtractionStrategy;
-
-    fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let map: HashMap<String, String> = pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        move |k| map.get(k).cloned()
-    }
-
-    #[test]
-    fn detects_azure_targets() {
-        use AzureTarget::*;
-        assert_eq!(
-            detect_azure_target("https://onelake.dfs.fabric.microsoft.com/ws/lh/Files"),
-            Some(OneLake)
-        );
-        assert_eq!(
-            detect_azure_target("abfss://ws@onelake.dfs.fabric.microsoft.com/lh"),
-            Some(OneLake)
-        );
-        assert_eq!(
-            detect_azure_target("abfss://raw@acct.dfs.core.windows.net/x"),
-            Some(Adls)
-        );
-        assert_eq!(
-            detect_azure_target("https://acct.dfs.core.windows.net/raw/x"),
-            Some(Adls)
-        );
-        assert_eq!(detect_azure_target("az://raw/x"), Some(Adls));
-        assert_eq!(detect_azure_target("./output"), None);
-        assert_eq!(detect_azure_target("s3://bucket/x"), None);
-    }
-
-    #[test]
-    fn service_principal_for_adls() {
-        let env = env_from(&[
-            ("AZURE_CLIENT_ID", "cid"),
-            ("AZURE_CLIENT_SECRET", "sec"),
-            ("AZURE_TENANT_ID", "tid"),
-        ]);
-        let (opts, cred) = storage_options_from_env(AzureTarget::Adls, &env);
-        assert_eq!(cred, AzureCredential::ServicePrincipal);
-        assert_eq!(opts["azure_client_secret"], "sec");
-        assert!(!opts.contains_key("use_fabric_endpoint"));
-    }
-
-    #[test]
-    fn onelake_always_sets_fabric_endpoint() {
-        let (opts, cred) = storage_options_from_env(AzureTarget::OneLake, &env_from(&[]));
-        assert_eq!(cred, AzureCredential::Default);
-        assert_eq!(opts["use_fabric_endpoint"], "true");
-    }
-
-    #[test]
-    fn bearer_token_takes_precedence() {
-        let env = env_from(&[
-            ("ONELAKE_BEARER_TOKEN", "tok"),
-            ("AZURE_CLIENT_ID", "cid"),
-            ("AZURE_CLIENT_SECRET", "sec"),
-            ("AZURE_TENANT_ID", "tid"),
-        ]);
-        let (opts, cred) = storage_options_from_env(AzureTarget::OneLake, &env);
-        assert_eq!(cred, AzureCredential::BearerToken);
-        assert_eq!(opts["bearer_token"], "tok");
-        assert!(!opts.contains_key("azure_client_secret"));
-    }
-
-    #[test]
-    fn adls_account_key_and_sas_and_workload_identity() {
-        let (o, c) = storage_options_from_env(
-            AzureTarget::Adls,
-            &env_from(&[("AZURE_STORAGE_ACCOUNT_KEY", "k")]),
-        );
-        assert_eq!(c, AzureCredential::AccountKey);
-        assert_eq!(o["azure_storage_account_key"], "k");
-
-        let (_, c) = storage_options_from_env(
-            AzureTarget::Adls,
-            &env_from(&[("AZURE_STORAGE_SAS_TOKEN", "sv=1")]),
-        );
-        assert_eq!(c, AzureCredential::SasToken);
-
-        // Account key is ignored for OneLake
-        let (_, c) = storage_options_from_env(
-            AzureTarget::OneLake,
-            &env_from(&[("AZURE_STORAGE_ACCOUNT_KEY", "k")]),
-        );
-        assert_eq!(c, AzureCredential::Default);
-
-        let (o, c) = storage_options_from_env(
-            AzureTarget::Adls,
-            &env_from(&[
-                ("AZURE_FEDERATED_TOKEN_FILE", "/var/run/token"),
-                ("AZURE_CLIENT_ID", "cid"),
-                ("AZURE_TENANT_ID", "tid"),
-            ]),
-        );
-        assert_eq!(c, AzureCredential::WorkloadIdentity);
-        assert_eq!(o["azure_federated_token_file"], "/var/run/token");
-    }
 
     fn entry(table: &str, enabled: bool, priority: i32, schedule: Option<&str>) -> CatalogEntry {
         CatalogEntry {
@@ -919,5 +873,79 @@ mod tests {
             format_extraction_summary(5, std::time::Duration::ZERO),
             "5 rows in 0.00s"
         );
+    }
+
+    #[tokio::test]
+    async fn extract_catalog_sequential_records_success_and_failure_summaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "sql_extractor_extract_seq_{}",
+            rust_sql_extractor::generate_run_id()
+        ));
+        tokio::fs::create_dir_all(dir.join("SalesLT"))
+            .await
+            .unwrap();
+
+        let connector =
+            rust_sql_extractor::connectors::mock::MockMssqlConnector::new("mock-source");
+        let entries = vec![
+            entry("Customer", true, 1, None),
+            entry("Product", true, 2, None),
+        ];
+        let run_opts = RunOptions {
+            concurrency: 1,
+            force_full: false,
+            track_deletes: false,
+            auto_reseed_on_gap: false,
+            save_catalog: false,
+            target_file_size_mb: None,
+            partitions: 1,
+            parquet_compression: rust_sql_extractor::ParquetCompression::default(),
+        };
+        let storage_options = HashMap::new();
+        let out_str = dir.to_string_lossy().into_owned();
+
+        let (ok_summaries, ok_err) = extract_catalog_sequential(
+            &connector,
+            &entries,
+            2,
+            run_opts,
+            "jsonl",
+            &out_str,
+            &storage_options,
+            "run-test-ok",
+        )
+        .await;
+        assert!(!ok_err);
+        assert_eq!(ok_summaries.len(), 2);
+        assert!(
+            ok_summaries
+                .iter()
+                .all(|s| s.status == RunStatus::Succeeded)
+        );
+        assert!(ok_summaries.iter().all(|s| s.rows_extracted == 2));
+        assert!(ok_summaries.iter().all(|s| s.error.is_none()));
+
+        let (fail_summaries, fail_err) = extract_catalog_sequential(
+            &connector,
+            &entries,
+            2,
+            run_opts,
+            "unsupported_format",
+            &out_str,
+            &storage_options,
+            "run-test-fail",
+        )
+        .await;
+        assert!(fail_err);
+        assert_eq!(fail_summaries.len(), 2);
+        assert!(fail_summaries.iter().all(|s| s.status == RunStatus::Failed));
+        assert!(fail_summaries.iter().all(|s| s.rows_extracted == 0));
+        assert!(fail_summaries.iter().all(|s| {
+            s.error
+                .as_deref()
+                .is_some_and(|e| e.contains("Unknown format"))
+        }));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }

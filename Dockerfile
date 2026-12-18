@@ -3,7 +3,7 @@
 # Stage 1: Build headless Rust binary (no Web UI / React / Node.js)
 FROM rust:1.100.1-bookworm AS builder
 
-ARG CARGO_FEATURES="mssql,postgres,mysql,sqlite,delta"
+ARG CARGO_FEATURES="mssql,postgres,mysql,sqlite,delta,azure-logs,azure-storage-logs"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \

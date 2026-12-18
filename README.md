@@ -21,11 +21,11 @@ A Rust library, CLI, and Web UI for extracting structured data from relational d
 Download pre-built binaries from [GitHub Releases](https://github.com/ArthurSteijn/rust-sql-extractor/releases), or pull the headless container image (compiled without the Web UI for Apache Airflow / Kubernetes pipelines):
 
 ```bash
-docker pull ghcr.io/arthursteijn/sql-extractor:0.4.0
-docker run --rm ghcr.io/arthursteijn/sql-extractor:0.4.0 --help
+docker pull ghcr.io/arthursteijn/sql-extractor:0.5.0
+docker run --rm ghcr.io/arthursteijn/sql-extractor:0.5.0 --help
 ```
 
-See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADLS Gen2 / OneLake container deployment guides, and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured **100M-row** Airflow benchmark comparisons (reaching **491,586 rows/s** with Tiberius `p=4` and **355,187 rows/s** with ADBC `p=4`).
+See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADLS Gen2 / OneLake container deployment guides, and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured **100M-row SQL Server** (`491,586 rows/s` Tiberius `p=4`) and **10M-row PostgreSQL 17** (**`1,469,421 rows/s`** `zstd(3)` / **`1,820,773 rows/s`** `snappy` via binary `COPY` + `ctid` `p=4`) benchmarks.
 
 ### Install CLI from Source
 
@@ -58,7 +58,7 @@ cargo build --release --all-features
 |-------------------------|--------------|-------------------|-------------------------|----------------------------------|
 | **Auto** (`auto`, default) | — | Auto-detects from URI/string | Depends on target | Picks `adbc` (`adbc://...` or `driver=...`), `postgres` (`postgres://`, `postgresql://`, `dbname=...`), `mysql` (`mysql://`, `mariadb://`), `sqlite` (`sqlite://`, `sqlite:`), else `tiberius` |
 | **Tiberius** (`tiberius`) | `mssql` | Pure-Rust TDS (`tiberius`) | **No** | SQL Server / Azure SQL (`Server=...` or `Driver={ODBC Driver ...}`) |
-| **PostgreSQL** (`postgres`) | `postgres` | Pure-Rust `tokio-postgres` + `rustls` | **No** | PostgreSQL (`postgres://...`, `postgresql://...`, or libpq key-value `host=... dbname=...`) |
+| **PostgreSQL** (`postgres`) | `postgres` | Pure-Rust `tokio-postgres` + `rustls` | **No** | PostgreSQL (`postgres://...`, `postgresql://...`, or libpq `host=... dbname=...`): binary `COPY` → Arrow streaming + `ctid` page partitioning |
 | **MySQL / MariaDB** (`mysql`) | `mysql` | Pure-Rust `mysql_async` + `rustls` | **No** | MySQL / MariaDB (`mysql://...`, `mariadb://...`) |
 | **SQLite** (`sqlite`) | `sqlite` | Bundled SQLite (`rusqlite`) | **No** — embedded C library compiled in | Local/embedded SQLite (`sqlite:///path/to/db.sqlite`, `sqlite:./local.db`, `sqlite::memory:`) |
 | **ADBC** (`adbc`) | `adbc` *(also in `ui`)* | Dynamic Apache Arrow ADBC driver | **Yes** — install once on host | Zero-JSON Arrow→Delta streaming, or extra databases (Snowflake, DuckDB, Flight SQL) |
@@ -67,7 +67,7 @@ cargo build --release --all-features
 
 1. Install Columnar's `dbc` CLI (see [columnar-tech/dbc](https://github.com/columnar-tech/dbc)) and install the driver you need:
    ```powershell
-   dbc install mssql
+   dbc install mssql       # or: dbc install postgresql
    ```
    *(Or provide a direct `.dll` / `.so` / `.dylib` path via `--adbc-driver` / `ADBC_DRIVER`.)*
 2. Select ADBC at runtime using any of:
@@ -129,8 +129,8 @@ sql-extractor extract --tables "SalesLT.Customer" --format csv --output ./export
 # List catalog tables for orchestrators (optionally filtered by schedule tag)
 sql-extractor tables --schedule hourly --format json
 
-# Extract catalog tables concurrently with intra-table partitioning, Parquet rotation, and read-only catalog state recovery
-sql-extractor extract --schedule hourly --concurrency 4 --partitions 8 --target-file-size-mb 256 --no-catalog-save
+# Extract catalog tables concurrently with intra-table partitioning, Parquet rotation, ZSTD compression, and read-only catalog state recovery
+sql-extractor extract --schedule hourly --concurrency 4 --partitions 8 --target-file-size-mb 256 --parquet-compression zstd --no-catalog-save
 
 # Launch the web UI (alias: `ui`)
 sql-extractor start --port 8080
@@ -151,18 +151,29 @@ sql-extractor schedule --api --port 8080
 | `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
 | `--output`, `-o` | `./output` | Output directory for extracted data |
 | `--catalog-dir` | `./catalog` | Directory for persistent catalog state |
+| `--log-format` | `text` (`$SQL_EXTRACTOR_LOG_FORMAT`) | Console log format (`text`, `json`) |
+| `--log-file` | unset (`$SQL_EXTRACTOR_LOG_FILE`) | Append structured JSONL `LogEvent` records to a local file |
+| `--appinsights-connection-string` | `$APPLICATIONINSIGHTS_CONNECTION_STRING` | Azure Application Insights connection string (`azure-logs` feature) |
+| `--cloud-role-name` | `sql-extractor` (`$SQL_EXTRACTOR_CLOUD_ROLE_NAME`) | Cloud role name reported to Application Insights |
+| `--log-analytics-dce` | `$AZURE_MONITOR_DCE_ENDPOINT` | Azure Monitor Data Collection Endpoint URL (`azure-logs` feature) |
+| `--log-analytics-dcr-id` | `$AZURE_MONITOR_DCR_IMMUTABLE_ID` | Azure Monitor Data Collection Rule immutable ID (`azure-logs` feature) |
+| `--log-analytics-stream` | `Custom-SqlExtractorLogs_CL` (`$AZURE_MONITOR_DCR_STREAM_NAME`) | Azure Monitor DCR target stream name |
+| `--log-storage-uri` | `$SQL_EXTRACTOR_LOG_STORAGE_URI` | Azure Blob / ADLS Gen2 / OneLake URI for partitioned JSONL log blobs (`azure-storage-logs` feature) |
+| `--log-storage-gzip` | `false` (`$SQL_EXTRACTOR_LOG_STORAGE_GZIP`) | Gzip-compress log blobs written to `--log-storage-uri` (`*.jsonl.gz`) |
 
-### Extract Command Performance Options
+### Extract Command Performance & Reporting Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--concurrency` | `4` | Max concurrent tables extracted (`1..=64`) |
-| `--partitions` | `1` (`$SQL_EXTRACTOR_PARTITIONS`) | Parallel PK-range streams per large integer-PK table (`1..=32`) |
+| `--partitions` | `1` (`$SQL_EXTRACTOR_PARTITIONS`) | Parallel streams per large table (`1..=32`): uses physical `ctid` heap pages on PostgreSQL (`relkind = 'r'`) or single integer PK ranges |
 | `--target-file-size-mb` | unset (`$SQL_EXTRACTOR_TARGET_FILE_SIZE_MB`) | Target Delta Parquet file size in MB for multi-file rotation (`0` disables) |
+| `--parquet-compression` | `zstd(3)` (`$SQL_EXTRACTOR_PARQUET_COMPRESSION`) | Delta Parquet compression codec (`zstd`, `zstd(1..=22)`, `snappy`, `gzip`, `lz4`, `uncompressed`) |
+| `--summary-file` | unset (`$SQL_EXTRACTOR_SUMMARY_FILE`) | Write machine-readable JSON `RunSummary` to a local path or Azure Storage URI (`azure-storage-logs` for remote URIs) |
 
 ## Usage Examples & Documentation
 
-See [`docs/EXAMPLES.md`](docs/EXAMPLES.md) for progressive examples across **CLI**, **Airflow/Containers**, **Web UI/REST API**, and **Rust Library** usage, or browse the full docs under [`docs/`](docs/index.md).
+See [`docs/EXAMPLES.md`](docs/EXAMPLES.md) for progressive examples across **CLI**, **Airflow/Containers**, **Web UI/REST API**, and **Rust Library** usage, [`docs/LOGGING.md`](docs/LOGGING.md) for structured JSONL logging, `--summary-file`, Application Insights, Log Analytics DCR, and Azure Storage log sinks, or browse the full docs under [`docs/`](docs/index.md).
 
 ## Development
 

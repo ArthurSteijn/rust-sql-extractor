@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use arrow_array::RecordBatch;
 use arrow_array::builder::{
     BinaryBuilder, BooleanBuilder, Decimal128Builder, Float64Builder, Int64Builder, StringBuilder,
@@ -9,8 +9,7 @@ use std::sync::Arc;
 use tiberius::{Column, ColumnType, Row};
 use tracing::debug;
 
-pub const ARROW_DECIMAL_PRECISION: u8 = 38;
-pub const ARROW_DECIMAL_SCALE: i8 = 10;
+pub use super::{ARROW_DECIMAL_PRECISION, ARROW_DECIMAL_SCALE, scale_decimal_to_i128};
 
 /// Map a Tiberius TDS `ColumnType` to the exact Arrow `DataType` produced by the
 /// `TypedRow` + `infer_schema` pipeline so Delta schemas remain 100% compatible.
@@ -29,21 +28,6 @@ pub fn column_type_to_arrow_type(col_type: ColumnType) -> DataType {
         ColumnType::BigVarBin | ColumnType::BigBinary | ColumnType::Image => DataType::Binary,
         _ => DataType::Utf8,
     }
-}
-
-/// Scale a `rust_decimal::Decimal` into an `i128` at fixed scale `ARROW_DECIMAL_SCALE` (10).
-pub fn scale_decimal_to_i128(d: rust_decimal::Decimal) -> Result<i128> {
-    let scale_u32 = u32::try_from(ARROW_DECIMAL_SCALE)
-        .map_err(|_| anyhow!("Negative Decimal scale {} unsupported", ARROW_DECIMAL_SCALE))?;
-    let rounded = d.round_dp(scale_u32);
-    let diff = scale_u32.saturating_sub(rounded.scale());
-    let factor = 10_i128
-        .checked_pow(diff)
-        .ok_or_else(|| anyhow!("Decimal scale factor overflow for {}", d))?;
-    rounded
-        .mantissa()
-        .checked_mul(factor)
-        .ok_or_else(|| anyhow!("Decimal128 overflow for {}", d))
 }
 
 enum ColumnBuilder {

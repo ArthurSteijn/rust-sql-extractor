@@ -17,7 +17,6 @@ use deltalake::kernel::{Action, StructField, StructType};
 use deltalake::protocol::SaveMode;
 use deltalake::writer::{DeltaWriter as DeltaWriterTrait, RecordBatchWriter};
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::Arc;
 use tracing::debug;
 use url::Url;
@@ -26,43 +25,10 @@ use schema::{
     align_arrow_schema_with_delta, normalize_record_batch_for_delta, rows_to_record_batch,
 };
 
+/// Convert a local path or cloud URI into a [`Url`], delegating to
+/// [`crate::azure_storage::path_to_url`].
 pub fn path_to_url(path: &str) -> Result<Url> {
-    if let Ok(url) = Url::parse(path)
-        && url.scheme().len() > 1
-        && url.scheme() != "file"
-    {
-        if url.scheme() == "https"
-            && (url.host_str() == Some("onelake.dfs.fabric.microsoft.com")
-                || url
-                    .host_str()
-                    .is_some_and(|h| h.ends_with(".dfs.core.windows.net")))
-        {
-            let host = url.host_str().unwrap_or_default();
-            let path_parts: Vec<&str> = url.path().trim_start_matches('/').split('/').collect();
-
-            if !path_parts.is_empty() && !path_parts[0].is_empty() {
-                let container = path_parts[0];
-                let rest_of_path = path_parts[1..].join("/");
-
-                let abfss_str = format!("abfss://{}@{}/{}", container, host, rest_of_path);
-                if let Ok(abfss_url) = Url::parse(&abfss_str) {
-                    tracing::info!("Translated HTTPS URL to native ABFSS: {}", abfss_url);
-                    return Ok(abfss_url);
-                }
-            }
-        }
-
-        return Ok(url);
-    }
-
-    if Path::new(path).is_absolute() {
-        Url::from_file_path(path)
-            .map_err(|_| anyhow::anyhow!("Failed to convert absolute path to URL: {}", path))
-    } else {
-        let abs_path = std::env::current_dir()?.join(path);
-        Url::from_file_path(&abs_path)
-            .map_err(|_| anyhow::anyhow!("Failed to convert relative path to URL: {:?}", abs_path))
-    }
+    crate::azure_storage::path_to_url(path)
 }
 
 pub(crate) fn is_missing_delta_table_error(err: &impl std::fmt::Display) -> bool {
@@ -140,6 +106,7 @@ pub struct DeltaWriter {
     cached_schema: Option<Arc<Schema>>,
     pending_state: Option<ExtractionState>,
     target_file_size: Option<u64>,
+    parquet_compression: crate::writers::ParquetCompression,
 }
 
 impl DeltaWriter {
@@ -153,6 +120,7 @@ impl DeltaWriter {
             cached_schema: None,
             pending_state: None,
             target_file_size: None,
+            parquet_compression: crate::writers::ParquetCompression::default(),
         }
     }
 
@@ -170,12 +138,22 @@ impl DeltaWriter {
             cached_schema: None,
             pending_state: None,
             target_file_size: None,
+            parquet_compression: crate::writers::ParquetCompression::default(),
         }
     }
 
     /// Configure target Parquet file size in bytes (`None` or `Some(0)` disables rotation).
     pub fn with_target_file_size(mut self, bytes: Option<u64>) -> Self {
         self.target_file_size = bytes.filter(|&b| b > 0);
+        self
+    }
+
+    /// Configure Parquet column compression codec (defaults to ZSTD level 3).
+    pub fn with_parquet_compression(
+        mut self,
+        compression: crate::writers::ParquetCompression,
+    ) -> Self {
+        self.parquet_compression = compression;
         self
     }
 
@@ -191,7 +169,9 @@ impl DeltaWriter {
 
         let mut guard = self.record_writer.lock().await;
         if guard.is_none() {
-            let mut rb_writer = RecordBatchWriter::for_table(table)?;
+            let writer_props = self.parquet_compression.to_writer_properties()?;
+            let mut rb_writer =
+                RecordBatchWriter::for_table(table)?.with_writer_properties(writer_props);
             if let Some(size) = self.target_file_size {
                 rb_writer = rb_writer.with_target_file_size(size);
             }
@@ -473,6 +453,7 @@ mod tests {
     use super::*;
     use crate::types::{CellValue, StrategyState, TypedRow};
     use serde_json::json;
+    use std::path::Path;
 
     #[test]
     fn test_build_pk_tuple_predicate_skips_null_pk_values() {
@@ -739,6 +720,82 @@ mod tests {
             parquet_count >= 2,
             "Expected >= 2 rotated parquet files with 8 KB target, got {}",
             parquet_count
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_delta_writer_parquet_compression_zstd_default_and_snappy() -> Result<()> {
+        use crate::writers::{ParquetCompression, Writer};
+        use deltalake::parquet::basic::Compression;
+        use deltalake::parquet::file::reader::{FileReader, SerializedFileReader};
+
+        async fn write_and_inspect(
+            suffix: &str,
+            compression: Option<ParquetCompression>,
+        ) -> Result<(Compression, u64)> {
+            let table_dir = std::env::temp_dir().join(format!(
+                "delta_test_codec_{}_{}",
+                suffix,
+                uuid_or_nanos()
+            ));
+            let _ = tokio::fs::remove_dir_all(&table_dir).await;
+            tokio::fs::create_dir_all(&table_dir).await?;
+
+            let mut writer = DeltaWriter::new(table_dir.to_string_lossy());
+            if let Some(c) = compression {
+                writer = writer.with_parquet_compression(c);
+            }
+
+            let rows: Vec<serde_json::Value> = (0..2_000)
+                .map(|i| {
+                    json!({
+                        "id": i,
+                        "payload": format!(
+                            "repetitive-payload-prefix-{:06}-{}",
+                            i % 10,
+                            "abcdef".repeat(20)
+                        )
+                    })
+                })
+                .collect();
+            let batch = make_test_batch(rows, "FullExtract", "b1");
+            writer.write_batch(&batch).await?;
+            writer.finish().await?;
+
+            let mut entries = tokio::fs::read_dir(&table_dir).await?;
+            let mut pq_path = None;
+            while let Some(entry) = entries.next_entry().await? {
+                if entry.file_name().to_string_lossy().ends_with(".parquet") {
+                    pq_path = Some(entry.path());
+                    break;
+                }
+            }
+            let pq_path = pq_path.expect("expected a written .parquet file");
+            let file_len = tokio::fs::metadata(&pq_path).await?.len();
+            let file = std::fs::File::open(&pq_path)?;
+            let reader = SerializedFileReader::new(file)?;
+            let actual_codec = reader.metadata().row_group(0).column(0).compression();
+
+            let _ = tokio::fs::remove_dir_all(&table_dir).await;
+            Ok((actual_codec, file_len))
+        }
+
+        let (default_codec, zstd_size) = write_and_inspect("default_zstd", None).await?;
+        let (snappy_codec, snappy_size) =
+            write_and_inspect("snappy", Some(ParquetCompression::Snappy)).await?;
+
+        assert!(
+            matches!(default_codec, Compression::ZSTD(_)),
+            "Default DeltaWriter compression must be ZSTD, got {:?}",
+            default_codec
+        );
+        assert_eq!(snappy_codec, Compression::SNAPPY);
+        assert!(
+            zstd_size < snappy_size,
+            "Expected ZSTD ({} bytes) to be smaller than Snappy ({} bytes)",
+            zstd_size,
+            snappy_size
         );
         Ok(())
     }

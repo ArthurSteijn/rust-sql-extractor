@@ -1,6 +1,6 @@
 # Headless Containers & Airflow Integration
 
-`rust-sql-extractor` can be built as a small, headless container without the Web UI, React bundle, or built-in scheduler (`--no-default-features --features mssql,postgres,mysql,sqlite,delta` by default) so external orchestrators such as Apache Airflow control scheduling, retries, concurrency, and secrets.
+`rust-sql-extractor` can be built as a small, headless container without the Web UI, React bundle, or built-in scheduler (`--no-default-features --features mssql,postgres,mysql,sqlite,delta,azure-logs,azure-storage-logs` by default) so external orchestrators such as Apache Airflow control scheduling, retries, concurrency, and secrets.
 
 ---
 
@@ -58,7 +58,7 @@ docker run --rm \
 
 ## 3. Azure ADLS Gen2 & OneLake Authentication Precedence
 
-For cloud Delta destinations (`abfss://`, `abfs://`, `az://`, `https://*.dfs.core.windows.net`, or `onelake.dfs.fabric.microsoft.com`), `sql-extractor extract` resolves credentials in the following order:
+For cloud Delta destinations (`abfss://`, `abfs://`, `az://`, `https://*.dfs.core.windows.net`, `https://*.blob.core.windows.net`, `onelake.dfs.fabric.microsoft.com`, or `onelake.blob.fabric.microsoft.com`), `sql-extractor extract` resolves credentials in the following order:
 
 | Priority | Environment Variable(s) | Target | Notes |
 |---|---|---|---|
@@ -109,6 +109,8 @@ Each entry in `catalog/entries.json` supports an optional `schedule` tag (e.g. `
   - `--force-full` (ignore saved incremental cursors for backfills)
   - `--track-deletes` (merge CDC/CT deletes into Delta)
   - `--auto-reseed-on-gap` (automatically run a full baseline if CDC/CT retention expired)
+  - `--summary-file <path|uri>` (`SQL_EXTRACTOR_SUMMARY_FILE`; write machine-readable `RunSummary` JSON locally or to Azure Storage)
+- **Global logging & Azure telemetry flags**: `--log-format json` (`SQL_EXTRACTOR_LOG_FORMAT`), `--log-file` (`SQL_EXTRACTOR_LOG_FILE`), `--appinsights-connection-string` (`APPLICATIONINSIGHTS_CONNECTION_STRING`), `--log-analytics-dce` / `--log-analytics-dcr-id`, and `--log-storage-uri` / `--log-storage-gzip` (see [Logging, Run Summaries & Azure Telemetry](LOGGING.md))
 
 ---
 
@@ -271,7 +273,7 @@ On Windows PowerShell (forwarding to WSL):
 .\scripts\benchmark-airflow.ps1 --smoke-test --teardown
 ```
 
-The DAG and Compose definitions forward `SQL_EXTRACTOR_CONNECTOR`, `ADBC_DRIVER`, `ADBC_DRIVER_PATH`, `SQL_EXTRACTOR_PARTITIONS`, `SQL_EXTRACTOR_TARGET_FILE_SIZE_MB`, and `SQL_EXTRACTOR_BATCH_SIZE` to each spawned extraction container, and `benchmark-airflow.sh` triggers runs via `airflow dags trigger` with `airflow tasks state` polling to avoid racing the standalone Airflow scheduler. Reports (`summary.txt`, `summary.json`, and per-run Airflow task logs) are written under `output/benchmarks/<timestamp>/`.
+The DAG and Compose definitions forward `SQL_EXTRACTOR_CONNECTOR`, `ADBC_DRIVER`, `ADBC_DRIVER_PATH`, `SQL_EXTRACTOR_PARTITIONS`, `SQL_EXTRACTOR_TARGET_FILE_SIZE_MB`, `SQL_EXTRACTOR_PARQUET_COMPRESSION`, and `SQL_EXTRACTOR_BATCH_SIZE` to each spawned extraction container, and `benchmark-airflow.sh` triggers runs via `airflow dags trigger` with `airflow tasks state` polling to avoid racing the standalone Airflow scheduler. Reports (`summary.txt`, `summary.json`, and per-run Airflow task logs) are written under `output/benchmarks/<timestamp>/`.
 
 See [Benchmarks](BENCHMARKS.md) for measured `100M`-row Tiberius (`p=1` / `p=4`, up to `491,586 rows/s`) vs. ADBC results and `1M`-row incremental hash-diff numbers.
 

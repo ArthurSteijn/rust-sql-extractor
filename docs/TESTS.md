@@ -11,12 +11,12 @@ This document describes the unit and integration test suites in **rust-sql-extra
 | [`integration_metadata.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_metadata.rs) | `mssql`, `delta` | 5 | Metadata extraction, enhanced schema discovery, and `ExtractionAdvisor` |
 | [`integration_extraction.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_extraction.rs) | `mssql`, `delta` | 8 | Writer formats, Delta extraction, row hashing, catalog workflow, CDC merge & force-full |
 | [`integration_mssql.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_mssql.rs) | `mssql` *(+ OneLake env tests)* | 6 | Connectivity smoke tests, Arrow stream parity, schema diagnostics, and optional OneLake extraction tests |
-| [`integration_postgres.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_postgres.rs) | `postgres`, `delta` | 4 | PostgreSQL metadata, advisor/catalog, rich types, watermark/filter/hash & Delta E2E |
+| [`integration_postgres.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_postgres.rs) | `postgres`, `delta` | 5 | PostgreSQL metadata, advisor/catalog, rich types, watermark/filter/hash, binary `COPY` Arrow & `ctid` Delta E2E |
 | [`integration_mysql.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_mysql.rs) | `mysql`, `delta` | 4 | MySQL / MariaDB metadata, advisor/catalog, rich types, watermark/filter/hash & Delta E2E |
 | [`integration_sqlite.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_sqlite.rs) | `sqlite`, `delta` | 6 | Self-contained SQLite metadata, advisor/catalog, rich types, partitioning, hash-diff merge & Delta E2E |
-| [`integration_adbc.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_adbc.rs) | `adbc`, `delta` | 1 | Live Arrow ADBC extraction to Delta Lake |
+| [`integration_adbc.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_adbc.rs) | `adbc`, `delta` | 2 | Live Arrow ADBC extraction (`mssql` and `postgresql` `ctid`) to Delta Lake |
 
-In addition, **unit tests** run without external database dependencies across `src/lib.rs` (109 tests) and `src/bin/sql-extractor` (37 tests).
+In addition, **unit tests** run without external database dependencies across `src/lib.rs` (164 tests) and `src/bin/sql-extractor` (46 tests).
 
 ---
 
@@ -58,6 +58,7 @@ In addition, **unit tests** run without external database dependencies across `s
 - **`test_postgres_advisor_and_catalog_refresh_e2e`** — Validates `ExtractionAdvisor` strategy selection (`Watermark`, `FullExtract`) and `Catalog` refresh/save/reload.
 - **`test_postgres_rich_types_and_writers_e2e`** — Verifies Postgres types (`NUMERIC`, `UUID`, `BYTEA`, `JSONB`, `TEXT[]`, timestamps) through CSV and JSON Lines writers.
 - **`test_postgres_delta_e2e_watermark_filter_hash_and_empty`** — End-to-end Delta extraction covering incremental watermarks, custom filters, SHA-256 hash-based merges, and empty tables.
+- **`test_postgres_binary_copy_arrow_and_ctid_partitioned_delta_e2e`** — Verifies direct `PostgresConnector` binary `COPY` Arrow streaming across seeded types, empty tables, and `p=4` physical `ctid` heap-page partitioning on a UUID-only table into Delta Lake.
 
 ---
 
@@ -84,6 +85,7 @@ In addition, **unit tests** run without external database dependencies across `s
 ## ADBC Tests (`integration_adbc.rs`)
 
 - **`adbc_live_extract_to_delta`** — Connects via an installed Arrow ADBC driver and streams `RecordBatch` data directly into `DeltaWriter`.
+- **`adbc_postgres_live_extract_and_ctid_partitioning`** — Connects via the ADBC `postgresql` driver (`POSTGRES_CONN`) and runs `p=4` `ctid` partitioned extraction into Delta Lake.
 
 ---
 

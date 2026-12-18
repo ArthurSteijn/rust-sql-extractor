@@ -63,6 +63,8 @@ pub struct ExtractionOptionsDto {
     pub target_file_size_mb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partitions: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parquet_compression: Option<String>,
 }
 
 impl ExtractionOptionsDto {
@@ -118,6 +120,11 @@ impl ExtractionOptionsDto {
             }
             opts.partitions = partitions;
         }
+        if let Some(ref codec) = self.parquet_compression {
+            opts.parquet_compression = codec
+                .parse::<rust_sql_extractor::ParquetCompression>()
+                .map_err(|e| e.to_string())?;
+        }
 
         Ok(opts)
     }
@@ -130,6 +137,7 @@ impl ExtractionOptionsDto {
             && self.auto_reseed_on_gap.is_none()
             && self.target_file_size_mb.is_none()
             && self.partitions.is_none()
+            && self.parquet_compression.is_none()
     }
 }
 
@@ -1176,5 +1184,39 @@ mod table_history_tests {
             ..Default::default()
         };
         assert!(too_high.to_extraction_options().is_err());
+    }
+
+    #[test]
+    fn test_extraction_options_dto_parquet_compression_validation() {
+        let ok = ExtractionOptionsDto {
+            parquet_compression: Some("zstd(1)".to_string()),
+            ..Default::default()
+        };
+        let opts = ok.to_extraction_options().unwrap();
+        assert_eq!(
+            opts.parquet_compression,
+            rust_sql_extractor::ParquetCompression::Zstd(1)
+        );
+
+        let snappy = ExtractionOptionsDto {
+            parquet_compression: Some("snappy".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            snappy.to_extraction_options().unwrap().parquet_compression,
+            rust_sql_extractor::ParquetCompression::Snappy
+        );
+
+        let invalid = ExtractionOptionsDto {
+            parquet_compression: Some("invalid_codec".to_string()),
+            ..Default::default()
+        };
+        assert!(invalid.to_extraction_options().is_err());
+
+        let out_of_range = ExtractionOptionsDto {
+            parquet_compression: Some("zstd(99)".to_string()),
+            ..Default::default()
+        };
+        assert!(out_of_range.to_extraction_options().is_err());
     }
 }

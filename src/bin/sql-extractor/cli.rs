@@ -34,6 +34,67 @@ pub struct Cli {
     /// ADBC driver name or shared library path (e.g. "mssql", "postgresql", "/path/to/driver.so")
     #[arg(long, global = true, env = "ADBC_DRIVER")]
     pub adbc_driver: Option<String>,
+
+    /// Console log output format: text, json
+    #[arg(
+        long,
+        global = true,
+        default_value_t = rust_sql_extractor::LogFormat::default(),
+        env = "SQL_EXTRACTOR_LOG_FORMAT"
+    )]
+    pub log_format: rust_sql_extractor::LogFormat,
+
+    /// Write structured JSONL logs to a local file in addition to console output
+    #[arg(long, global = true, env = "SQL_EXTRACTOR_LOG_FILE")]
+    pub log_file: Option<PathBuf>,
+
+    /// Azure Application Insights connection string for log/event telemetry
+    #[arg(
+        long,
+        global = true,
+        env = "APPLICATIONINSIGHTS_CONNECTION_STRING",
+        hide_env_values = true
+    )]
+    pub appinsights_connection_string: Option<String>,
+
+    /// Cloud role name tag reported to Azure Monitor / Application Insights
+    #[arg(
+        long,
+        global = true,
+        default_value = "sql-extractor",
+        env = "SQL_EXTRACTOR_CLOUD_ROLE_NAME"
+    )]
+    pub cloud_role_name: String,
+
+    /// Azure Monitor Data Collection Endpoint (DCE) URL for Log Analytics ingestion
+    #[arg(long, global = true, env = "AZURE_MONITOR_DCE_ENDPOINT")]
+    pub log_analytics_dce: Option<String>,
+
+    /// Azure Monitor Data Collection Rule (DCR) immutable ID (e.g. "dcr-...")
+    #[arg(long, global = true, env = "AZURE_MONITOR_DCR_IMMUTABLE_ID")]
+    pub log_analytics_dcr_id: Option<String>,
+
+    /// Azure Monitor DCR target stream name
+    #[arg(
+        long,
+        global = true,
+        default_value = "Custom-SqlExtractorLogs_CL",
+        env = "AZURE_MONITOR_DCR_STREAM_NAME"
+    )]
+    pub log_analytics_stream: String,
+
+    /// Azure Blob / ADLS Gen2 / OneLake URI for streaming partitioned JSONL log blobs
+    #[arg(
+        long,
+        global = true,
+        env = "SQL_EXTRACTOR_LOG_STORAGE_URI",
+        hide_env_values = true
+    )]
+    pub log_storage_uri: Option<String>,
+
+    /// Gzip-compress log blobs written to --log-storage-uri (*.jsonl.gz)
+    #[arg(long, global = true, env = "SQL_EXTRACTOR_LOG_STORAGE_GZIP")]
+    pub log_storage_gzip: bool,
 }
 
 #[derive(Subcommand)]
@@ -101,6 +162,18 @@ pub enum Commands {
         /// Number of parallel PK range streams per large table (1 disables intra-table partitioning)
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32), env = "SQL_EXTRACTOR_PARTITIONS")]
         partitions: u16,
+
+        /// Parquet compression codec for Delta files: zstd, zstd(1..=22), snappy, gzip, lz4, uncompressed
+        #[arg(
+            long,
+            default_value_t = rust_sql_extractor::ParquetCompression::default(),
+            env = "SQL_EXTRACTOR_PARQUET_COMPRESSION"
+        )]
+        parquet_compression: rust_sql_extractor::ParquetCompression,
+
+        /// Write machine-readable JSON run summary (local path or Azure Storage URI)
+        #[arg(long, env = "SQL_EXTRACTOR_SUMMARY_FILE", hide_env_values = true)]
+        summary_file: Option<String>,
     },
 
     /// List catalog tables (for orchestrators like Airflow); no DB connection needed
@@ -302,5 +375,206 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["sql-extractor", "extract", "--partitions", "0"]).is_err());
         assert!(Cli::try_parse_from(["sql-extractor", "extract", "--partitions", "64"]).is_err());
+    }
+
+    #[test]
+    fn test_extract_parquet_compression_flag() {
+        let default_cli = Cli::try_parse_from(["sql-extractor", "extract"]).unwrap();
+        match default_cli.command {
+            Commands::Extract {
+                parquet_compression,
+                ..
+            } => {
+                assert_eq!(
+                    parquet_compression,
+                    rust_sql_extractor::ParquetCompression::Zstd(3)
+                );
+            }
+            _ => panic!("expected extract"),
+        }
+
+        let snappy_cli = Cli::try_parse_from([
+            "sql-extractor",
+            "extract",
+            "--parquet-compression",
+            "snappy",
+        ])
+        .unwrap();
+        match snappy_cli.command {
+            Commands::Extract {
+                parquet_compression,
+                ..
+            } => {
+                assert_eq!(
+                    parquet_compression,
+                    rust_sql_extractor::ParquetCompression::Snappy
+                );
+            }
+            _ => panic!("expected extract"),
+        }
+
+        let zstd1_cli = Cli::try_parse_from([
+            "sql-extractor",
+            "extract",
+            "--parquet-compression",
+            "zstd(1)",
+        ])
+        .unwrap();
+        match zstd1_cli.command {
+            Commands::Extract {
+                parquet_compression,
+                ..
+            } => {
+                assert_eq!(
+                    parquet_compression,
+                    rust_sql_extractor::ParquetCompression::Zstd(1)
+                );
+            }
+            _ => panic!("expected extract"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "sql-extractor",
+                "extract",
+                "--parquet-compression",
+                "zstd(99)"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_logging_and_summary_flags_parse() {
+        let defaults = Cli::try_parse_from(["sql-extractor", "extract"]).unwrap();
+        assert_eq!(defaults.log_format, rust_sql_extractor::LogFormat::Text);
+        assert!(defaults.log_file.is_none());
+        match &defaults.command {
+            Commands::Extract { summary_file, .. } => assert!(summary_file.is_none()),
+            _ => panic!("expected extract"),
+        }
+
+        let custom = Cli::try_parse_from([
+            "sql-extractor",
+            "--log-format",
+            "json",
+            "--log-file",
+            "/tmp/extractor.jsonl",
+            "extract",
+            "--summary-file",
+            "/tmp/summary.json",
+        ])
+        .unwrap();
+        assert_eq!(custom.log_format, rust_sql_extractor::LogFormat::Json);
+        assert_eq!(
+            custom.log_file.as_deref(),
+            Some(std::path::Path::new("/tmp/extractor.jsonl"))
+        );
+        match custom.command {
+            Commands::Extract { summary_file, .. } => {
+                assert_eq!(summary_file.as_deref(), Some("/tmp/summary.json"));
+            }
+            _ => panic!("expected extract"),
+        }
+    }
+
+    #[test]
+    fn test_appinsights_flags_parse_and_hide_env_values() {
+        let cmd = Cli::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "appinsights_connection_string")
+            .expect("appinsights_connection_string arg must exist");
+        assert!(
+            arg.is_hide_env_values_set(),
+            "APPLICATIONINSIGHTS_CONNECTION_STRING must hide env values in --help"
+        );
+
+        let defaults = Cli::try_parse_from(["sql-extractor", "extract"]).unwrap();
+        assert!(defaults.appinsights_connection_string.is_none());
+        assert_eq!(defaults.cloud_role_name, "sql-extractor");
+
+        let cli = Cli::try_parse_from([
+            "sql-extractor",
+            "--appinsights-connection-string",
+            "InstrumentationKey=00000000-0000-0000-0000-000000000000",
+            "--cloud-role-name",
+            "airflow-extract",
+            "extract",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.appinsights_connection_string.as_deref(),
+            Some("InstrumentationKey=00000000-0000-0000-0000-000000000000")
+        );
+        assert_eq!(cli.cloud_role_name, "airflow-extract");
+    }
+
+    #[test]
+    fn test_log_analytics_dcr_flags_parse() {
+        let defaults = Cli::try_parse_from(["sql-extractor", "extract"]).unwrap();
+        assert!(defaults.log_analytics_dce.is_none());
+        assert!(defaults.log_analytics_dcr_id.is_none());
+        assert_eq!(defaults.log_analytics_stream, "Custom-SqlExtractorLogs_CL");
+
+        let cli = Cli::try_parse_from([
+            "sql-extractor",
+            "--log-analytics-dce",
+            "https://dce.ingest.monitor.azure.com",
+            "--log-analytics-dcr-id",
+            "dcr-00112233445566778899aabbccddeeff",
+            "--log-analytics-stream",
+            "Custom-MyLogs_CL",
+            "extract",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            cli.log_analytics_dce.as_deref(),
+            Some("https://dce.ingest.monitor.azure.com")
+        );
+        assert_eq!(
+            cli.log_analytics_dcr_id.as_deref(),
+            Some("dcr-00112233445566778899aabbccddeeff")
+        );
+        assert_eq!(cli.log_analytics_stream, "Custom-MyLogs_CL");
+    }
+
+    #[test]
+    fn test_log_storage_flags_parse() {
+        let mut cmd = Cli::command();
+        let storage_arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "log_storage_uri")
+            .expect("log_storage_uri arg must exist");
+        assert!(
+            storage_arg.is_hide_env_values_set(),
+            "SQL_EXTRACTOR_LOG_STORAGE_URI must hide env values in --help"
+        );
+        let extract_sub = cmd
+            .find_subcommand_mut("extract")
+            .expect("extract subcommand must exist");
+        let summary_arg = extract_sub
+            .get_arguments()
+            .find(|a| a.get_id() == "summary_file")
+            .expect("summary_file arg must exist");
+        assert!(
+            summary_arg.is_hide_env_values_set(),
+            "SQL_EXTRACTOR_SUMMARY_FILE must hide env values in --help"
+        );
+
+        let cli = Cli::try_parse_from([
+            "sql-extractor",
+            "--log-storage-uri",
+            "https://myacct.blob.core.windows.net/logs/sql-extractor",
+            "--log-storage-gzip",
+            "extract",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.log_storage_uri.as_deref(),
+            Some("https://myacct.blob.core.windows.net/logs/sql-extractor")
+        );
+        assert!(cli.log_storage_gzip);
     }
 }

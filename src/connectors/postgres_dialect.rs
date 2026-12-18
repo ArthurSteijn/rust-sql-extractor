@@ -290,6 +290,55 @@ impl SqlDialect for PostgresDialect {
         }
     }
 
+    fn supports_ctid_partitioning(&self) -> bool {
+        true
+    }
+
+    fn build_ctid_page_count_query(&self, schema: &str, table: &str) -> Result<Option<String>> {
+        // Validate identifiers first even though metadata lookup uses escaped string literals.
+        let _ = pg_quote_identifier_segment(schema)?;
+        let _ = pg_quote_identifier_segment(table)?;
+        let clean_schema = schema.trim().trim_matches('"').replace("\"\"", "\"");
+        let clean_table = table.trim().trim_matches('"').replace("\"\"", "\"");
+        Ok(Some(format!(
+            "SELECT \
+                 c.relkind::text AS relkind, \
+                 CASE \
+                     WHEN c.relkind = 'r' THEN (pg_relation_size(c.oid) / current_setting('block_size')::bigint) \
+                     ELSE 0 \
+                 END AS page_count \
+             FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = '{}' AND c.relname = '{}'",
+            escape_sql_string_inner(&clean_schema)?,
+            escape_sql_string_inner(&clean_table)?,
+        )))
+    }
+
+    fn build_ctid_range_query(
+        &self,
+        schema: &str,
+        table: &str,
+        start_page: u64,
+        end_page_exclusive: Option<u64>,
+        base_where: Option<&str>,
+    ) -> Result<String> {
+        let quoted_table = self.quote_table(schema, table)?;
+        let ctid_pred = match end_page_exclusive {
+            Some(end_page) => {
+                format!("ctid >= '({start_page},0)'::tid AND ctid < '({end_page},0)'::tid")
+            }
+            None => format!("ctid >= '({start_page},0)'::tid"),
+        };
+
+        match crate::connectors::dialect::strip_leading_where(base_where) {
+            Some(pred) => Ok(format!(
+                "SELECT * FROM {quoted_table} WHERE ({pred}) AND ({ctid_pred})"
+            )),
+            None => Ok(format!("SELECT * FROM {quoted_table} WHERE {ctid_pred}")),
+        }
+    }
+
     fn build_preview_query(
         &self,
         schema: &str,
@@ -847,5 +896,42 @@ mod tests {
         assert!(POSTGRES_DIALECT.is_datetime_data_type("timestamp with time zone"));
         assert!(POSTGRES_DIALECT.is_datetime_data_type("timestamptz"));
         assert!(!POSTGRES_DIALECT.is_datetime_data_type("integer"));
+    }
+
+    #[test]
+    fn test_postgres_dialect_ctid_queries_and_validation() {
+        assert!(POSTGRES_DIALECT.supports_ctid_partitioning());
+
+        let count_sql = POSTGRES_DIALECT
+            .build_ctid_page_count_query("Sales", "OrderItems")
+            .unwrap()
+            .expect("postgres returns a ctid page count query");
+        assert!(count_sql.contains("pg_relation_size(c.oid)"));
+        assert!(count_sql.contains("current_setting('block_size')::bigint"));
+        assert!(count_sql.contains("c.relkind::text AS relkind"));
+        assert!(count_sql.contains("n.nspname = 'Sales'"));
+        assert!(count_sql.contains("c.relname = 'OrderItems'"));
+
+        assert!(
+            POSTGRES_DIALECT
+                .build_ctid_page_count_query("public; DROP TABLE x", "orders")
+                .is_err()
+        );
+
+        let mid = POSTGRES_DIALECT
+            .build_ctid_range_query("public", "orders", 100, Some(200), None)
+            .unwrap();
+        assert_eq!(
+            mid,
+            r#"SELECT * FROM "public"."orders" WHERE ctid >= '(100,0)'::tid AND ctid < '(200,0)'::tid"#
+        );
+
+        let tail = POSTGRES_DIALECT
+            .build_ctid_range_query("public", "orders", 200, None, Some("WHERE status = 'paid'"))
+            .unwrap();
+        assert_eq!(
+            tail,
+            r#"SELECT * FROM "public"."orders" WHERE (status = 'paid') AND (ctid >= '(200,0)'::tid)"#
+        );
     }
 }

@@ -105,8 +105,8 @@ To Do List
   - [x] Add a table-specific extraction view (e.g., an Extractions / Run History tab in the table detail panel alongside Strategy & Filter, Schema & Columns, Data Preview, and Row Validation) showing past extraction runs, status, method, row counts, duration, and query for the selected table. *(Implemented: `GET /api/catalog/{schema}/{table}/runs` endpoint and `TableHistoryTab` in `TableInspector`)*
   - [x] Enhance Data Preview in the UI to show a `[source]` reference, add the option to preview extracted (target) data, and add filtering for the previewed data. *(Implemented: `side=source|target`, `filter`, `limit` on `/api/catalog/{schema}/{table}/preview`, `[source]`/`[target]` reference + query chip, AST-validated server-side filtering, and quick search/sort in `DataPreviewTab`)*
   - [x] Add per-table and total CLI extraction duration + throughput (`rows/s`) logging, quiet `buoyant_kernel`/`datafusion` default log filters, and Azure SQL Serverless handshake timeout retry.
-  - [ ] Add structured JSON logging mode (`--log-format json`) for log aggregators (Datadog, Loki, ELK).
-  - [ ] Add machine-readable CLI run summary output (`--summary-file` / Airflow XCom JSON) with per-table rows, duration, and status.
+  - [x] Add structured JSON logging mode (`--log-format json`) for log aggregators (Datadog, Loki, ELK), plus `--log-file`, Application Insights (`azure-logs`), Log Analytics DCE+DCR (`azure-logs`), and partitioned Azure Storage JSONL logs (`azure-storage-logs`).
+  - [x] Add machine-readable CLI run summary output (`--summary-file` / Airflow XCom JSON) with per-table rows, duration, and status (supporting local paths and Azure Storage URIs).
   - [ ] Add optional Delta output stats (table size and Parquet file count) to extraction summaries.
 - **Performance & Optimization**
   - [x] Upgrade deltalake to 0.30 *(Completed: Upgraded from 0.26 to 0.30, fixed breaking API changes - DeltaOps deprecated in favor of DeltaTable methods, URL type required, StructType::try_new)*
@@ -120,8 +120,11 @@ To Do List
   - [x] Direct `TiberiusConnector` → Arrow column builders (`query_record_batches` / `supports_arrow_stream()`) to bypass intermediate `TypedRow` / `CellValue` allocations.
   - [x] Intra-table parallel range partitioning (`--partitions`, `ExtractionOptions.partitions`) across single integer PK ranges with atomic Delta commit.
   - [x] Configurable Delta Parquet file rotation (`--target-file-size-mb`, `target_file_size_bytes`) via `RecordBatchWriter::with_target_file_size`.
+  - [x] Configurable Delta Parquet column compression (`--parquet-compression`, `ParquetCompression`, defaulting to `zstd(3)` via `WriterProperties`).
+  - [x] PostgreSQL physical `ctid` heap-page parallel partitioning (`PostgresDialect` + `partitioning.rs`) shared by `PostgresConnector` and `AdbcConnector`, plus ADBC PostgreSQL Arrow batch normalization (`schema.rs`).
+  - [x] Pure-Rust `PostgresConnector` binary `COPY (...) TO STDOUT (FORMAT binary)` direct-to-Arrow streaming (`postgres_arrow.rs` / `supports_arrow_stream() -> true`).
   - [x] True incremental hash-diff merge for `FullExtract` + `use_hashing: true` (`hash_diff.rs`, skipping unchanged rows and supporting `--track-deletes`).
-  - [x] End-to-end 100M Orders (`491,586 rows/s` Tiberius `p=4`, `355,187 rows/s` ADBC `p=4`) / 1M Customer Hash Full Airflow benchmarks ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+  - [x] End-to-end 100M MSSQL Orders (`491,586 rows/s` Tiberius `p=4`, `355,187 rows/s` ADBC `p=4`), 1M Customer Hash Full Airflow, and 10M PostgreSQL 17 `bench_orders` (`1,469,421 rows/s` `zstd(3)`, `1,820,773 rows/s` `snappy` via binary `COPY` + `ctid` `p=4`) benchmarks ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 - **CI/CD**
   - [ ] Add GitHub Actions for CI/CD.
     -[ ] CI test: test, build, install, connect to MSSQL, extract metadata, extract data, upsert demo db, extract data, compare rows
@@ -131,9 +134,9 @@ To Do List
 
 Project conventions and structure
 ---------------------------------
-- **Repository layout**: `Cargo.toml`, `src/` (`catalog.rs`, `connectors/` with `dialect.rs` + `mssql_dialect.rs` + `postgres_dialect.rs` + `mysql_dialect.rs` + `sqlite_dialect.rs` + `tiberius_connector.rs` + `postgres_connector.rs` + `mysql_connector.rs` + `sqlite_connector.rs` + `adbc_connector.rs`, `data_extractor/` split into `full.rs`/`cdc.rs`/`change_tracking.rs`/`watermark.rs`/`hashing.rs`, `filter.rs`, `metadata_extractor.rs`, `extraction_advisor.rs`, `schedule.rs`, `storage_io.rs`, `types.rs` with `TypedRow`/`CellValue`, `writers/delta_writer/` split into `schema.rs`/`merge.rs`/`checkpoint.rs`, and `src/bin/sql-extractor/` CLI + Axum API), `ui-react/` (React 19 + TypeScript UI compiled to `ui/dist/`), `tests/` (integration tests), `docs/` (documentation), `.env.example` (sample config).
+- **Repository layout**: `Cargo.toml`, `src/` (`catalog.rs`, `azure_storage.rs`, `connectors/` with `dialect.rs` + `mssql_dialect.rs` + `postgres_dialect.rs` + `mysql_dialect.rs` + `sqlite_dialect.rs` + `tiberius_connector.rs` + `postgres_connector.rs` + `mysql_connector.rs` + `sqlite_connector.rs` + `adbc_connector.rs`, `data_extractor/` split into `full.rs`/`cdc.rs`/`change_tracking.rs`/`watermark.rs`/`hashing.rs`, `filter.rs`, `logging/` with `file_sink.rs`/`summary.rs`/`app_insights.rs`/`log_analytics_dcr.rs`/`azure_auth.rs`/`azure_storage_sink.rs`, `metadata_extractor.rs`, `extraction_advisor.rs`, `schedule.rs`, `storage_io.rs`, `types.rs` with `TypedRow`/`CellValue`, `writers/delta_writer/` split into `schema.rs`/`merge.rs`/`checkpoint.rs`, and `src/bin/sql-extractor/` CLI + Axum API), `ui-react/` (React 19 + TypeScript UI compiled to `ui/dist/`), `tests/` (integration tests), `docs/` (documentation), `.env.example` (sample config).
 - **Edition**: 2024 (with `rust-toolchain.toml`).
-- **Dependencies**: `tokio` (async runtime), `tiberius` (`0.13`, `mssql`), `tokio-postgres` (`0.7`, `postgres`), `mysql_async` (`0.37`, `mysql`), `rusqlite` (`0.43`, `sqlite`), `adbc_core`/`adbc_driver_manager` (`0.25.0`, `adbc`), `deltalake` (`1.1`, `delta`), `axum` (`0.8`, `ui`), `serde_json`, `chrono`, `rust_decimal`, `anyhow`, `async-trait`, `sha2`.
+- **Dependencies**: `tokio` (async runtime), `tiberius` (`0.13`, `mssql`), `tokio-postgres` (`0.7`, `postgres`), `mysql_async` (`0.37`, `mysql`), `rusqlite` (`0.43`, `sqlite`), `adbc_core`/`adbc_driver_manager` (`0.25.0`, `adbc`), `deltalake` (`1.1`, `delta`), `reqwest`/`flate2` (`azure-logs`), `object_store`/`url`/`flate2` (`azure-storage-logs`), `axum` (`0.8`, `ui`), `serde_json`, `chrono`, `rust_decimal`, `anyhow`, `async-trait`, `sha2`.
 - **Security & State**: Web UI / API enforces localhost `Host` header validation (DNS-rebinding protection), per-session `X-Api-Token` / `Bearer` token authentication, AST-validated `custom_filter` predicates, atomic JSON writes under `.catalog.lock`, and Delta-log state checkpoints (`rust_sql_extractor.state`).
 - **Features**:
   - `mssql` — gates `TiberiusConnector` and MSSQL TDS dependencies
@@ -142,6 +145,8 @@ Project conventions and structure
   - `sqlite` — gates `SqliteConnector` (bundled `rusqlite`)
   - `adbc` — gates `AdbcConnector` (`adbc_core` / `adbc_driver_manager`)
   - `delta` — gates `DeltaWriter` and `deltalake` dependencies
+  - `azure-logs` — gates Azure Application Insights Track v2 and Azure Monitor Log Analytics DCE+DCR log sinks
+  - `azure-storage-logs` — gates partitioned JSONL log blobs (`--log-storage-uri`) and remote Azure Storage `--summary-file` uploads via `object_store`
   - `ui` — gates the web UI, schedule API, ADBC runtime switching, and cron scheduler
 - **Secrets**: never commit credentials. Use `.env` for local development (do not commit `.env`, only `.env.example`). Pass credentials via `MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `SQLITE_CONN`, or `DATABASE_URL` environment variables.
 - **Testing**: unit tests for types and mock connector; self-contained SQLite E2E tests (`integration_sqlite.rs`); database integration tests for MSSQL (`MSSQL_CONN`), PostgreSQL (`POSTGRES_CONN`), MySQL (`MYSQL_CONN`), and ADBC (`ADBC_CONN`).

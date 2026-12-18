@@ -555,7 +555,7 @@ mod tests {
             assert_eq!(conn.dialect().name(), "postgres");
             assert_eq!(conn.dialect().default_schema(), "public");
             #[cfg(any(feature = "delta", feature = "adbc"))]
-            assert!(!conn.supports_arrow_stream());
+            assert!(conn.supports_arrow_stream());
         }
 
         #[cfg(feature = "mysql")]

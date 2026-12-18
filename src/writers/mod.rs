@@ -38,6 +38,7 @@ pub trait Writer: Send + Sync {
 
 pub mod csv_writer;
 pub mod jsonl_writer;
+pub mod parquet_compression;
 pub mod writer_format;
 
 #[cfg(feature = "delta")]
@@ -45,16 +46,16 @@ pub mod delta_writer;
 
 pub use csv_writer::CsvWriter;
 pub use jsonl_writer::JsonLinesWriter;
+pub use parquet_compression::ParquetCompression;
 pub use writer_format::WriterFormat;
 
 #[cfg(feature = "delta")]
 pub use delta_writer::{ChangeOperation, DeltaWriter, MergeDeltaWriter};
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "delta", feature = "adbc")))]
 mod tests {
     use super::*;
 
-    #[cfg(any(feature = "delta", feature = "adbc"))]
     #[tokio::test]
     async fn test_default_writer_rejects_record_batch() {
         use arrow_array::{Int32Array, RecordBatch};

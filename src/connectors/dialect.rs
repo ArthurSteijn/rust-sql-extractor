@@ -133,22 +133,7 @@ pub trait SqlDialect: Send + Sync {
         let op = if upper_inclusive { "<=" } else { "<" };
         let range_pred = format!("{quoted_pk} >= {lower_inclusive} AND {quoted_pk} {op} {upper}");
 
-        let base_predicate = base_where.and_then(|raw| {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let stripped = trimmed
-                .strip_prefix("WHERE")
-                .or_else(|| trimmed.strip_prefix("where"))
-                .unwrap_or(trimmed)
-                .trim();
-            if stripped.is_empty() {
-                None
-            } else {
-                Some(stripped)
-            }
-        });
+        let base_predicate = strip_leading_where(base_where);
 
         match base_predicate {
             Some(pred) => Ok(format!(
@@ -156,6 +141,32 @@ pub trait SqlDialect: Send + Sync {
             )),
             None => Ok(format!("SELECT * FROM {quoted_table} WHERE {range_pred}")),
         }
+    }
+
+    /// Whether this engine supports PostgreSQL `ctid` physical heap-page partitioning.
+    fn supports_ctid_partitioning(&self) -> bool {
+        false
+    }
+
+    /// Build a single-row query returning `relkind` (`TEXT`) and `page_count` (`BIGINT`)
+    /// for physical `ctid` page-range splitting. Returns `Ok(None)` when unsupported.
+    fn build_ctid_page_count_query(&self, _schema: &str, _table: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Build a physical `ctid` page-range `SELECT * FROM <table> WHERE ...` query.
+    fn build_ctid_range_query(
+        &self,
+        _schema: &str,
+        _table: &str,
+        _start_page: u64,
+        _end_page_exclusive: Option<u64>,
+        _base_where: Option<&str>,
+    ) -> Result<String> {
+        anyhow::bail!(
+            "ctid page partitioning is not supported by dialect '{}'",
+            self.name()
+        )
     }
 
     /// Return whether a column `DATA_TYPE` name represents a date/timestamp type suitable for datetime watermarks.
@@ -295,6 +306,22 @@ pub trait SqlDialect: Send + Sync {
     }
 }
 
+/// Strip an optional leading `WHERE` keyword and whitespace from a filter predicate.
+pub(crate) fn strip_leading_where(raw: Option<&str>) -> Option<&str> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let stripped = trimmed
+            .strip_prefix("WHERE")
+            .or_else(|| trimmed.strip_prefix("where"))
+            .unwrap_or(trimmed)
+            .trim();
+        (!stripped.is_empty()).then_some(stripped)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +383,22 @@ mod tests {
                 )
                 .unwrap(),
             "SELECT * FROM [dbo].[Orders] WHERE ([Status] = 'A' OR [Status] = 'B') AND ([OrderId] >= 100 AND [OrderId] <= 200)"
+        );
+    }
+
+    #[test]
+    fn test_default_dialect_does_not_support_ctid_partitioning() {
+        assert!(!MSSQL_DIALECT.supports_ctid_partitioning());
+        assert_eq!(
+            MSSQL_DIALECT
+                .build_ctid_page_count_query("dbo", "Orders")
+                .unwrap(),
+            None
+        );
+        assert!(
+            MSSQL_DIALECT
+                .build_ctid_range_query("dbo", "Orders", 0, Some(10), None)
+                .is_err()
         );
     }
 }

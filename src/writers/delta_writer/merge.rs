@@ -231,6 +231,7 @@ pub struct MergeDeltaWriter {
     cached_schema: Option<Arc<Schema>>,
     pending_state: Option<ExtractionState>,
     target_file_size: Option<u64>,
+    parquet_compression: crate::writers::ParquetCompression,
     track_deletes: bool,
     hash_merge_state: Option<HashMergeState>,
 }
@@ -248,6 +249,7 @@ impl MergeDeltaWriter {
             cached_schema: None,
             pending_state: None,
             target_file_size: None,
+            parquet_compression: crate::writers::ParquetCompression::default(),
             track_deletes: false,
             hash_merge_state: None,
         }
@@ -270,6 +272,7 @@ impl MergeDeltaWriter {
             cached_schema: None,
             pending_state: None,
             target_file_size: None,
+            parquet_compression: crate::writers::ParquetCompression::default(),
             track_deletes: false,
             hash_merge_state: None,
         }
@@ -278,6 +281,15 @@ impl MergeDeltaWriter {
     /// Configure target Parquet file size in bytes (`None` or `Some(0)` disables rotation).
     pub fn with_target_file_size(mut self, bytes: Option<u64>) -> Self {
         self.target_file_size = bytes.filter(|&b| b > 0);
+        self
+    }
+
+    /// Configure Parquet column compression codec (defaults to ZSTD level 3).
+    pub fn with_parquet_compression(
+        mut self,
+        compression: crate::writers::ParquetCompression,
+    ) -> Self {
+        self.parquet_compression = compression;
         self
     }
 
@@ -290,8 +302,10 @@ impl MergeDeltaWriter {
     fn build_record_batch_writer(
         table: &DeltaTable,
         target_file_size: Option<u64>,
+        parquet_compression: crate::writers::ParquetCompression,
     ) -> Result<RecordBatchWriter> {
-        let mut writer = RecordBatchWriter::for_table(table)?;
+        let writer_props = parquet_compression.to_writer_properties()?;
+        let mut writer = RecordBatchWriter::for_table(table)?.with_writer_properties(writer_props);
         if let Some(size) = target_file_size.filter(|&b| b > 0) {
             writer = writer.with_target_file_size(size);
         }
@@ -449,13 +463,19 @@ impl MergeDeltaWriter {
                 &updates,
                 &target_fields,
                 self.target_file_size,
+                self.parquet_compression,
             )
             .await?;
         }
         if !inserts.is_empty() {
-            table =
-                Self::apply_inserts_static(table, &inserts, &target_fields, self.target_file_size)
-                    .await?;
+            table = Self::apply_inserts_static(
+                table,
+                &inserts,
+                &target_fields,
+                self.target_file_size,
+                self.parquet_compression,
+            )
+            .await?;
         }
 
         self.table = Some(table);
@@ -490,6 +510,7 @@ impl MergeDeltaWriter {
         rows: &[TypedRow],
         fields: &[Field],
         target_file_size: Option<u64>,
+        parquet_compression: crate::writers::ParquetCompression,
     ) -> Result<DeltaTable> {
         if rows.is_empty() {
             return Ok(table);
@@ -509,13 +530,21 @@ impl MergeDeltaWriter {
                 table = new_table;
             } else {
                 debug!("Upsert delete skipped (no matching rows or error)");
-                return Self::apply_inserts_static(table, rows, fields, target_file_size).await;
+                return Self::apply_inserts_static(
+                    table,
+                    rows,
+                    fields,
+                    target_file_size,
+                    parquet_compression,
+                )
+                .await;
             }
         }
 
         let schema = Arc::new(Schema::new(fields.to_vec()));
         let batch = rows_to_record_batch(rows, schema)?;
-        let mut writer = Self::build_record_batch_writer(&table, target_file_size)?;
+        let mut writer =
+            Self::build_record_batch_writer(&table, target_file_size, parquet_compression)?;
         writer.write(batch).await?;
         writer.flush_and_commit(&mut table).await?;
 
@@ -528,6 +557,7 @@ impl MergeDeltaWriter {
         rows: &[TypedRow],
         fields: &[Field],
         target_file_size: Option<u64>,
+        parquet_compression: crate::writers::ParquetCompression,
     ) -> Result<DeltaTable> {
         if rows.is_empty() {
             return Ok(table);
@@ -535,7 +565,8 @@ impl MergeDeltaWriter {
 
         let schema = Arc::new(Schema::new(fields.to_vec()));
         let batch = rows_to_record_batch(rows, schema)?;
-        let mut writer = Self::build_record_batch_writer(&table, target_file_size)?;
+        let mut writer =
+            Self::build_record_batch_writer(&table, target_file_size, parquet_compression)?;
         writer.write(batch).await?;
         writer.flush_and_commit(&mut table).await?;
 
@@ -580,7 +611,11 @@ impl MergeDeltaWriter {
 
         let schema = Arc::new(Schema::new(fields.to_vec()));
         let batch = rows_to_record_batch(rows, schema)?;
-        let mut writer = Self::build_record_batch_writer(&table, target_file_size)?;
+        let mut writer = Self::build_record_batch_writer(
+            &table,
+            target_file_size,
+            crate::writers::ParquetCompression::default(),
+        )?;
         writer
             .write_with_mode(batch, WriteMode::MergeSchema)
             .await?;
@@ -670,7 +705,11 @@ impl MergeDeltaWriter {
                     .table
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("Delta table not initialized"))?;
-                let writer = Self::build_record_batch_writer(table, self.target_file_size)?;
+                let writer = Self::build_record_batch_writer(
+                    table,
+                    self.target_file_size,
+                    self.parquet_compression,
+                )?;
                 self.hash_merge_state = Some(HashMergeState::Baseline {
                     writer: Box::new(tokio::sync::Mutex::new(writer)),
                     target_fields,
@@ -805,8 +844,11 @@ impl crate::writers::Writer for MergeDeltaWriter {
                     } else {
                         let schema = Arc::new(Schema::new(target_fields));
                         let rb = rows_to_record_batch(&pending_rows, schema)?;
-                        let mut writer =
-                            Self::build_record_batch_writer(&table, self.target_file_size)?;
+                        let mut writer = Self::build_record_batch_writer(
+                            &table,
+                            self.target_file_size,
+                            self.parquet_compression,
+                        )?;
                         writer.write_with_mode(rb, WriteMode::MergeSchema).await?;
                         writer.flush().await?.into_iter().map(Action::Add).collect()
                     };

@@ -186,6 +186,28 @@ pub mod mock {
     }
 }
 
+#[cfg(any(feature = "delta", feature = "adbc"))]
+pub const ARROW_DECIMAL_PRECISION: u8 = 38;
+#[cfg(any(feature = "delta", feature = "adbc"))]
+pub const ARROW_DECIMAL_SCALE: i8 = 10;
+
+/// Scale a `rust_decimal::Decimal` into an `i128` at fixed scale [`ARROW_DECIMAL_SCALE`] (10).
+#[cfg(any(feature = "delta", feature = "adbc"))]
+pub fn scale_decimal_to_i128(d: rust_decimal::Decimal) -> Result<i128> {
+    let scale_u32 = u32::try_from(ARROW_DECIMAL_SCALE).map_err(|_| {
+        anyhow::anyhow!("Negative Decimal scale {} unsupported", ARROW_DECIMAL_SCALE)
+    })?;
+    let rounded = d.round_dp(scale_u32);
+    let diff = scale_u32.saturating_sub(rounded.scale());
+    let factor = 10_i128
+        .checked_pow(diff)
+        .ok_or_else(|| anyhow::anyhow!("Decimal scale factor overflow for {}", d))?;
+    rounded
+        .mantissa()
+        .checked_mul(factor)
+        .ok_or_else(|| anyhow::anyhow!("Decimal128 overflow for {}", d))
+}
+
 #[cfg(feature = "mssql")]
 pub mod tiberius_connector;
 
@@ -194,6 +216,9 @@ pub mod tiberius_arrow;
 
 #[cfg(feature = "postgres")]
 pub mod postgres_connector;
+
+#[cfg(all(feature = "postgres", any(feature = "delta", feature = "adbc")))]
+pub mod postgres_arrow;
 
 #[cfg(feature = "mysql")]
 pub mod mysql_connector;

@@ -451,8 +451,8 @@ Each connector exposes `fn dialect(&self) -> &dyn SqlDialect` ([src/connectors/d
 Implemented dialects: `MssqlDialect` (`mssql_dialect.rs`), `PostgresDialect` (`postgres_dialect.rs`), `MysqlDialect` (`mysql_dialect.rs`), and `SqliteDialect` (`sqlite_dialect.rs`).
 
 ### `PostgresConnector` (`postgres` feature)
-- Entry point: `src/connectors/postgres_connector.rs` (`POSTGRES_CONN` or `DATABASE_URL`).
-- Uses `tokio-postgres` + `tokio-postgres-rustls` (`ring` TLS provider) with typed decoding (`NUMERIC`, `UUID`, `BYTEA`, `JSON`/`JSONB`, `TIMESTAMPTZ`, PostgreSQL arrays).
+- Entry point: `src/connectors/postgres_connector.rs` + `src/connectors/postgres_arrow.rs` (`POSTGRES_CONN` or `DATABASE_URL`).
+- Uses `tokio-postgres` + `tokio-postgres-rustls` (`ring` TLS provider), streams `COPY (...) TO STDOUT (FORMAT binary)` directly into Arrow `RecordBatch` builders (`supports_arrow_stream() == true`) with a `query_raw` fallback, and supports physical `ctid` heap-page partitioning for `--partitions > 1`.
 
 ### `MysqlConnector` (`mysql` feature)
 - Entry point: `src/connectors/mysql_connector.rs` (`MYSQL_CONN`).

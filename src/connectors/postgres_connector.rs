@@ -468,10 +468,110 @@ impl Connector for PostgresConnector {
         )
         .boxed()
     }
+
+    #[cfg(any(feature = "delta", feature = "adbc"))]
+    fn supports_arrow_stream(&self) -> bool {
+        true
+    }
+
+    #[cfg(any(feature = "delta", feature = "adbc"))]
+    fn query_record_batches(
+        &self,
+        _table_name: &str,
+        query: &str,
+        batch_size: usize,
+    ) -> Option<BoxStream<'static, Result<arrow_array::RecordBatch>>> {
+        use crate::connectors::postgres_arrow::{
+            PgBinaryCopyParser, PgRowBatchBuilder, is_copy_eligible_query,
+        };
+        use futures::StreamExt;
+
+        let conn_str = self.conn_str.clone();
+        let query = query.to_string();
+        let effective_batch_size = if batch_size == 0 { 100_000 } else { batch_size };
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+
+        tokio::spawn(async move {
+            let res: Result<()> = async {
+                let client = connect_client(&conn_str).await?;
+                let stmt = client.prepare(&query).await?;
+                let cols = stmt.columns();
+                if cols.is_empty() {
+                    return Ok(());
+                }
+
+                let mut builder = PgRowBatchBuilder::from_columns(cols, effective_batch_size);
+                let mut used_copy = false;
+
+                if let Some(copy_body) = is_copy_eligible_query(&query) {
+                    let copy_sql = format!("COPY ({}) TO STDOUT (FORMAT binary)", copy_body);
+                    match client.copy_out(&copy_sql).await {
+                        Ok(copy_stream) => {
+                            used_copy = true;
+                            futures::pin_mut!(copy_stream);
+                            let mut parser = PgBinaryCopyParser::new();
+
+                            while let Some(chunk_res) = copy_stream.try_next().await? {
+                                parser.push_chunk(&chunk_res, &mut builder)?;
+                                if builder.len() >= effective_batch_size {
+                                    let rb = builder.finish_batch()?;
+                                    if tx.send(Ok(rb)).await.is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                            }
+                            parser.finish()?;
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "Binary COPY unavailable for query, falling back to query_raw: {}",
+                                e
+                            );
+                        }
+                    }
+                }
+
+                if !used_copy {
+                    let row_stream = client
+                        .query_raw(&stmt, std::iter::empty::<&(dyn ToSql + Sync)>())
+                        .await?;
+                    futures::pin_mut!(row_stream);
+                    while let Some(row) = row_stream.try_next().await? {
+                        builder.append_row(&row)?;
+                        if builder.len() >= effective_batch_size {
+                            let rb = builder.finish_batch()?;
+                            if tx.send(Ok(rb)).await.is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+
+                if !builder.is_empty() {
+                    let rb = builder.finish_batch()?;
+                    let _ = tx.send(Ok(rb)).await;
+                }
+                Ok(())
+            }
+            .await;
+
+            if let Err(e) = res {
+                let _ = tx.send(Err(e)).await;
+            }
+        });
+
+        Some(
+            stream::unfold(
+                rx,
+                |mut rx| async move { rx.recv().await.map(|val| (val, rx)) },
+            )
+            .boxed(),
+        )
+    }
 }
 
 /// Raw wire fallback for custom enums, domains, `NUMERIC` `NaN`/`Infinity`, `"char"`, and unknown types.
-struct RawPgFallback(Vec<u8>);
+pub(crate) struct RawPgFallback(pub(crate) Vec<u8>);
 
 impl<'a> FromSql<'a> for RawPgFallback {
     fn from_sql(
@@ -496,7 +596,7 @@ fn serialize_array<'a, T: serde::Serialize + FromSql<'a>>(row: &'a Row, idx: usi
     }
 }
 
-fn decode_special_pg_numeric(raw: &[u8]) -> Option<&'static str> {
+pub(crate) fn decode_special_pg_numeric(raw: &[u8]) -> Option<&'static str> {
     if raw.len() >= 8 {
         let sign = u16::from_be_bytes([raw[4], raw[5]]);
         return match sign {
@@ -727,6 +827,18 @@ mod tests {
         assert_eq!(conn.dialect().name(), "postgres");
         let mut stream = conn.extract_table_batches("public.users; DROP TABLE users;--", 100);
         let first = stream.next().await.expect("error item");
+        assert!(first.is_err());
+    }
+
+    #[cfg(any(feature = "delta", feature = "adbc"))]
+    #[tokio::test]
+    async fn test_postgres_connector_supports_arrow_stream_and_rejects_bad_identifier() {
+        let conn = PostgresConnector::new("postgresql://postgres:pw@localhost:5432/test");
+        assert!(conn.supports_arrow_stream());
+        let mut arrow_stream = conn
+            .extract_table_record_batches("public.users; DROP TABLE users;--", 100)
+            .expect("PostgresConnector supports Arrow streaming");
+        let first = arrow_stream.next().await.expect("error item");
         assert!(first.is_err());
     }
 }

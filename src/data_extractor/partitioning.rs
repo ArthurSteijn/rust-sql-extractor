@@ -24,6 +24,52 @@ pub struct PkRange {
     pub upper_inclusive: bool,
 }
 
+/// Contiguous physical heap-page (`ctid`) range for a single parallel PostgreSQL extraction stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtidRange {
+    pub index: usize,
+    pub start_page: u64,
+    /// Exclusive upper page bound; `None` on the final range so newly appended pages are included.
+    pub end_page_exclusive: Option<u64>,
+}
+
+/// Split `[0, total_pages)` into up to `partitions` contiguous heap-page ranges.
+/// The last range leaves `end_page_exclusive` open (`None`) to avoid missing tail blocks.
+pub fn compute_ctid_ranges(total_pages: u64, partitions: usize) -> Vec<CtidRange> {
+    if total_pages == 0 || partitions == 0 {
+        return Vec::new();
+    }
+    if total_pages == 1 || partitions == 1 {
+        return vec![CtidRange {
+            index: 0,
+            start_page: 0,
+            end_page_exclusive: None,
+        }];
+    }
+
+    let count = (partitions as u64).min(total_pages) as usize;
+    let step = total_pages / (count as u64);
+    let remainder = total_pages % (count as u64);
+
+    let mut ranges = Vec::with_capacity(count);
+    let mut cursor = 0u64;
+
+    for idx in 0..count {
+        let extra = if (idx as u64) < remainder { 1 } else { 0 };
+        let width = step + extra;
+        let is_last = idx + 1 == count;
+        let end = if is_last { None } else { Some(cursor + width) };
+        ranges.push(CtidRange {
+            index: idx,
+            start_page: cursor,
+            end_page_exclusive: end,
+        });
+        cursor += width;
+    }
+
+    ranges
+}
+
 fn is_integer_sql_type(sql_type: &str) -> bool {
     let lower = sql_type.trim().to_ascii_lowercase();
     let base = lower.split('(').next().unwrap_or(&lower).trim();
@@ -112,22 +158,79 @@ fn cell_to_i64(cell: &CellValue) -> Option<i64> {
 }
 
 impl<'a> DataExtractor<'a> {
-    /// Attempt a parallel PK-range-partitioned full extraction.
-    /// Returns `Ok(None)` when the table is not eligible (`partitions <= 1`, no single integer PK,
-    /// empty table, or single-row bounds) so callers fall back seamlessly to single-stream extraction.
-    pub(super) async fn try_extract_full_partitioned(
+    async fn try_build_ctid_partition_plan(
         &self,
         advice: &TableExtractionAdvice,
-        options: &ExtractionOptions,
-        table_path: &str,
+        partitions: usize,
         where_clause: Option<&str>,
-        strategy_state: StrategyState,
-        total_rows: Option<usize>,
-    ) -> Result<Option<ExtractionResult>> {
-        if options.partitions <= 1 || advice.use_hashing {
+    ) -> Result<Option<(Vec<String>, String)>> {
+        let dialect = self.connector.dialect();
+        if !dialect.supports_ctid_partitioning() {
+            return Ok(None);
+        }
+        let Some(page_count_sql) =
+            dialect.build_ctid_page_count_query(&advice.schema, &advice.table)?
+        else {
+            return Ok(None);
+        };
+
+        let mut probe_stream = self
+            .connector
+            .query_batches("ctid_pages", &page_count_sql, 1);
+        let Some(probe_batch) = probe_stream.next().await.transpose()? else {
+            return Ok(None);
+        };
+        let Some(row) = probe_batch.rows.first() else {
+            return Ok(None);
+        };
+
+        let relkind = row
+            .get_ignore_ascii_case("relkind")
+            .and_then(|c| c.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if relkind != "r" {
             return Ok(None);
         }
 
+        let page_count = row
+            .get_ignore_ascii_case("page_count")
+            .and_then(cell_to_i64)
+            .unwrap_or(0);
+        if page_count < (partitions as i64) {
+            return Ok(None);
+        }
+
+        let ranges = compute_ctid_ranges(page_count as u64, partitions);
+        if ranges.len() <= 1 {
+            return Ok(None);
+        }
+
+        let mut queries = Vec::with_capacity(ranges.len());
+        for range in &ranges {
+            queries.push(dialect.build_ctid_range_query(
+                &advice.schema,
+                &advice.table,
+                range.start_page,
+                range.end_page_exclusive,
+                where_clause,
+            )?);
+        }
+
+        let summary_suffix = format!(
+            "partitioned across {} ctid heap-page ranges (0..{})",
+            ranges.len(),
+            page_count
+        );
+        Ok(Some((queries, summary_suffix)))
+    }
+
+    async fn try_build_pk_partition_plan(
+        &self,
+        advice: &TableExtractionAdvice,
+        partitions: usize,
+        where_clause: Option<&str>,
+    ) -> Result<Option<(Vec<String>, String)>> {
         let Some(pk_col) = is_partitionable_pk(advice) else {
             return Ok(None);
         };
@@ -157,11 +260,46 @@ impl<'a> DataExtractor<'a> {
             return Ok(None);
         }
 
-        let ranges = compute_pk_ranges(min_pk, max_pk, options.partitions);
+        let ranges = compute_pk_ranges(min_pk, max_pk, partitions);
         if ranges.len() <= 1 {
             return Ok(None);
         }
 
+        let mut queries = Vec::with_capacity(ranges.len());
+        for range in &ranges {
+            queries.push(dialect.build_pk_range_query(
+                &advice.schema,
+                &advice.table,
+                &pk_col,
+                range.lower_inclusive,
+                range.upper,
+                range.upper_inclusive,
+                where_clause,
+            )?);
+        }
+
+        let summary_suffix = format!(
+            "partitioned across {} PK ranges on {} ({}..={})",
+            ranges.len(),
+            pk_col,
+            min_pk,
+            max_pk
+        );
+        Ok(Some((queries, summary_suffix)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_partition_queries(
+        &self,
+        advice: &TableExtractionAdvice,
+        options: &ExtractionOptions,
+        table_path: &str,
+        where_clause: Option<&str>,
+        partition_queries: Vec<String>,
+        strategy_state: StrategyState,
+        total_rows: Option<usize>,
+        summary_suffix: &str,
+    ) -> Result<Option<ExtractionResult>> {
         let delta_fields: Vec<StructField> = advice
             .columns
             .iter()
@@ -172,13 +310,10 @@ impl<'a> DataExtractor<'a> {
         }
 
         tracing::info!(
-            "Partitioned full extract for {}.{} across {} PK ranges on {} ({}..={})",
+            "Partitioned full extract for {}.{}: {}",
             advice.schema,
             advice.table,
-            ranges.len(),
-            pk_col,
-            min_pk,
-            max_pk
+            summary_suffix
         );
 
         let mut table =
@@ -186,28 +321,20 @@ impl<'a> DataExtractor<'a> {
                 .await?;
 
         let target_file_size = options.target_file_size_bytes();
+        let writer_props = options.parquet_compression.to_writer_properties()?;
         let progress_counter = Arc::new(AtomicUsize::new(0));
         let delta_schema = table.snapshot()?.schema();
         let table_ref = &table;
 
         let part_results: Vec<Result<(usize, Vec<deltalake::kernel::Add>)>> =
-            stream::iter(ranges.iter().copied())
-                .map(|range| {
-                    let pk_col = pk_col.clone();
+            stream::iter(partition_queries)
+                .map(|part_sql| {
                     let progress = progress_counter.clone();
                     let delta_schema = delta_schema.clone();
+                    let writer_props = writer_props.clone();
                     async move {
-                        let part_sql = dialect.build_pk_range_query(
-                            &advice.schema,
-                            &advice.table,
-                            &pk_col,
-                            range.lower_inclusive,
-                            range.upper,
-                            range.upper_inclusive,
-                            where_clause,
-                        )?;
-
-                        let mut rb_writer = RecordBatchWriter::for_table(table_ref)?;
+                        let mut rb_writer = RecordBatchWriter::for_table(table_ref)?
+                            .with_writer_properties(writer_props);
                         if let Some(size) = target_file_size {
                             rb_writer = rb_writer.with_target_file_size(size);
                         }
@@ -313,12 +440,13 @@ impl<'a> DataExtractor<'a> {
         commit_parallel_adds(&mut table, all_adds, Some(state.clone())).await?;
 
         let summary_query = format!(
-            "{} /* partitioned across {} PK ranges on {} ({}..={}) */",
-            dialect.build_select_all_query(&advice.schema, &advice.table, where_clause)?,
-            ranges.len(),
-            pk_col,
-            min_pk,
-            max_pk
+            "{} /* {} */",
+            self.connector.dialect().build_select_all_query(
+                &advice.schema,
+                &advice.table,
+                where_clause
+            )?,
+            summary_suffix
         );
 
         Ok(Some(ExtractionResult {
@@ -326,6 +454,48 @@ impl<'a> DataExtractor<'a> {
             rows_extracted: total_extracted,
             query: summary_query,
         }))
+    }
+
+    /// Attempt a parallel range-partitioned full extraction (`ctid` heap pages on PostgreSQL,
+    /// or single integer PK ranges otherwise).
+    /// Returns `Ok(None)` when the table is not eligible so callers fall back seamlessly.
+    pub(super) async fn try_extract_full_partitioned(
+        &self,
+        advice: &TableExtractionAdvice,
+        options: &ExtractionOptions,
+        table_path: &str,
+        where_clause: Option<&str>,
+        strategy_state: StrategyState,
+        total_rows: Option<usize>,
+    ) -> Result<Option<ExtractionResult>> {
+        if options.partitions <= 1 || advice.use_hashing {
+            return Ok(None);
+        }
+
+        let Some((queries, summary_suffix)) = (match self
+            .try_build_ctid_partition_plan(advice, options.partitions, where_clause)
+            .await?
+        {
+            Some(plan) => Some(plan),
+            None => {
+                self.try_build_pk_partition_plan(advice, options.partitions, where_clause)
+                    .await?
+            }
+        }) else {
+            return Ok(None);
+        };
+
+        self.execute_partition_queries(
+            advice,
+            options,
+            table_path,
+            where_clause,
+            queries,
+            strategy_state,
+            total_rows,
+            &summary_suffix,
+        )
+        .await
     }
 }
 
@@ -473,5 +643,210 @@ mod tests {
         assert_eq!(wide.first().unwrap().lower_inclusive, i64::MIN / 2);
         assert_eq!(wide.last().unwrap().upper, i64::MAX / 2);
         assert!(wide.last().unwrap().upper_inclusive);
+    }
+
+    #[test]
+    fn test_compute_ctid_ranges_covers_heap_pages_with_open_tail() {
+        let ranges = compute_ctid_ranges(100, 4);
+        assert_eq!(
+            ranges,
+            vec![
+                CtidRange {
+                    index: 0,
+                    start_page: 0,
+                    end_page_exclusive: Some(25),
+                },
+                CtidRange {
+                    index: 1,
+                    start_page: 25,
+                    end_page_exclusive: Some(50),
+                },
+                CtidRange {
+                    index: 2,
+                    start_page: 50,
+                    end_page_exclusive: Some(75),
+                },
+                CtidRange {
+                    index: 3,
+                    start_page: 75,
+                    end_page_exclusive: None,
+                },
+            ]
+        );
+
+        let remainder_ranges = compute_ctid_ranges(10, 4);
+        assert_eq!(remainder_ranges.len(), 4);
+        assert_eq!(remainder_ranges[0].start_page, 0);
+        assert_eq!(remainder_ranges[0].end_page_exclusive, Some(3));
+        assert_eq!(remainder_ranges[1].start_page, 3);
+        assert_eq!(remainder_ranges[1].end_page_exclusive, Some(6));
+        assert_eq!(remainder_ranges[2].start_page, 6);
+        assert_eq!(remainder_ranges[2].end_page_exclusive, Some(8));
+        assert_eq!(remainder_ranges[3].start_page, 8);
+        assert_eq!(remainder_ranges[3].end_page_exclusive, None);
+
+        assert!(compute_ctid_ranges(0, 4).is_empty());
+        assert!(compute_ctid_ranges(100, 0).is_empty());
+        assert_eq!(compute_ctid_ranges(1, 4).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_try_extract_full_partitioned_uses_ctid_on_postgres_without_int_pk() -> Result<()>
+    {
+        use crate::connectors::postgres_dialect::POSTGRES_DIALECT;
+        use crate::connectors::{Connector, SqlDialect};
+        use crate::types::{ExtractedBatch, ExtractionMetadata, TableSchema};
+        use tokio::sync::Mutex;
+
+        struct StubCtidConnector {
+            relkind: &'static str,
+            page_count: i64,
+            queries: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Connector for StubCtidConnector {
+            fn dialect(&self) -> &dyn SqlDialect {
+                &POSTGRES_DIALECT
+            }
+
+            async fn discover_schema(&self, table: &str) -> Result<TableSchema> {
+                Ok(TableSchema {
+                    name: table.to_string(),
+                    columns: vec![],
+                })
+            }
+
+            fn extract_table_batches(
+                &self,
+                table: &str,
+                batch_size: usize,
+            ) -> futures::stream::BoxStream<'static, Result<ExtractedBatch>> {
+                self.query_batches(table, &format!("SELECT * FROM {}", table), batch_size)
+            }
+
+            fn query_batches(
+                &self,
+                table_name: &str,
+                query: &str,
+                _batch_size: usize,
+            ) -> futures::stream::BoxStream<'static, Result<ExtractedBatch>> {
+                let q = query.to_string();
+                let queries = self.queries.clone();
+                let relkind = self.relkind;
+                let page_count = self.page_count;
+                let tbl = table_name.to_string();
+                futures::stream::once(async move {
+                    queries.lock().await.push(q.clone());
+                    let rows = if q.contains("pg_relation_size") {
+                        vec![serde_json::json!({"relkind": relkind, "page_count": page_count})]
+                    } else if q.contains("'(0,0)'") {
+                        vec![serde_json::json!({"uid": "a1", "payload": "p1"})]
+                    } else {
+                        vec![serde_json::json!({"uid": "a2", "payload": "p2"})]
+                    };
+                    ExtractedBatch::from_json_rows(
+                        tbl,
+                        rows,
+                        ExtractionMetadata {
+                            source: "stub-pg".to_string(),
+                            started_at: Utc::now(),
+                            finished_at: None,
+                            batch_id: "b1".to_string(),
+                        },
+                    )
+                })
+                .boxed()
+            }
+        }
+
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let conn = StubCtidConnector {
+            relkind: "r",
+            page_count: 100,
+            queries: queries.clone(),
+        };
+        let out_dir = std::env::temp_dir().join(format!(
+            "ctid_part_test_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+        tokio::fs::create_dir_all(&out_dir).await?;
+
+        // UUID primary key is NOT integer-PK partitionable, yet Postgres ctid MUST handle p=2.
+        let advice = TableExtractionAdvice {
+            schema: "public".to_string(),
+            table: "events".to_string(),
+            strategy: ExtractionStrategy::FullExtract,
+            primary_key_columns: vec!["uid".to_string()],
+            recommendation_summary: String::new(),
+            columns: vec![
+                ColumnEntry {
+                    name: "uid".to_string(),
+                    data_type: "uuid".to_string(),
+                    is_nullable: false,
+                    is_identity: false,
+                },
+                ColumnEntry {
+                    name: "payload".to_string(),
+                    data_type: "text".to_string(),
+                    is_nullable: true,
+                    is_identity: false,
+                },
+            ],
+            use_hashing: false,
+        };
+        let opts = ExtractionOptions {
+            partitions: 2,
+            ..Default::default()
+        };
+        let extractor = DataExtractor::new(&conn, out_dir.to_string_lossy().as_ref());
+        let table_path = out_dir.join("public").join("events");
+        tokio::fs::create_dir_all(&table_path).await?;
+
+        let result = extractor
+            .try_extract_full_partitioned(
+                &advice,
+                &opts,
+                table_path.to_string_lossy().as_ref(),
+                None,
+                StrategyState::FullExtract { completed: true },
+                None,
+            )
+            .await?
+            .expect("ctid partitioning must handle UUID-PK Postgres table");
+
+        assert_eq!(result.rows_extracted, 2);
+        let ran = queries.lock().await;
+        assert!(
+            ran.iter()
+                .any(|q| q.contains("ctid >= '(0,0)'::tid AND ctid < '(50,0)'::tid"))
+        );
+        assert!(
+            ran.iter()
+                .any(|q| q.contains("ctid >= '(50,0)'::tid") && !q.contains("AND ctid <"))
+        );
+
+        let parent_queries = Arc::new(Mutex::new(Vec::new()));
+        let parent_conn = StubCtidConnector {
+            relkind: "p",
+            page_count: 100,
+            queries: parent_queries,
+        };
+        let parent_ext = DataExtractor::new(&parent_conn, out_dir.to_string_lossy().as_ref());
+        let parent_res = parent_ext
+            .try_extract_full_partitioned(
+                &advice,
+                &opts,
+                table_path.to_string_lossy().as_ref(),
+                None,
+                StrategyState::FullExtract { completed: true },
+                None,
+            )
+            .await?;
+        assert!(parent_res.is_none());
+
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+        Ok(())
     }
 }

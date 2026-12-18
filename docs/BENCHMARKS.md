@@ -1,6 +1,6 @@
-# Large-Scale Benchmark Results (MSSQL + Airflow → Delta Lake)
+# Large-Scale Benchmark Results (MSSQL & PostgreSQL → Delta Lake)
 
-This page documents end-to-end throughput, scaling, and Delta Lake storage benchmarks comparing **v0.4.0** (direct Tiberius Arrow builders, parallel PK partitioning, Parquet rotation, and incremental hash-diff merge) against the earlier baseline using the local Docker + Apache Airflow Compose harness ([`scripts/benchmark-airflow.sh`](../scripts/benchmark-airflow.sh)).
+This page documents end-to-end throughput, scaling, and Delta Lake storage benchmarks across **SQL Server** (comparing **v0.4.0** direct Tiberius Arrow builders, parallel PK partitioning, Parquet rotation, and incremental hash-diff merge against the earlier baseline using [`scripts/benchmark-airflow.sh`](../scripts/benchmark-airflow.sh)) and **PostgreSQL 17** (**v0.5.0** pure-Rust binary `COPY` Arrow streaming, `ctid` heap-page partitioning, and default `zstd(3)` Parquet compression).
 
 ---
 
@@ -55,7 +55,29 @@ This page documents end-to-end throughput, scaling, and Delta Lake storage bench
 
 ---
 
-## Reproducing the Benchmark
+## 3. 10M PostgreSQL 17 `public.bench_orders` (`FullExtract` → Delta)
+
+Measured in local headless Docker containers (`postgres:17-alpine` + `sql-extractor`) on a **10,000,000-row** synthetic orders table **without an integer primary key** (`public.bench_orders`, 8 columns including `BIGINT`, `INTEGER`, `VARCHAR`, `NUMERIC(12,2)`, `NUMERIC(14,2)`, `UUID`, `DATE`, `TEXT`; `1,116 MB`, `142,858` heap pages, `SUM(order_key) = 50000005000000`, seeded in `25.24s`), using `--batch-size 100000 --target-file-size-mb 256 --force-full --no-catalog-save`:
+
+| Configuration | Wall (s) | Extractor (s) | Throughput (rows/s) | Parquet Files | Delta Logs | Delta Size (MB) | Verified Rows |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`postgres` (`p=1`, `zstd(3)`)** | 9.70 | 9.04 | 1,105,901 | 1 | 2 | 225.84 | 10,000,000 |
+| **`postgres` (`p=4` `ctid`, `zstd(3)`)** | 7.78 | **6.81** | **1,469,421** | 4 | 2 | 226.77 | 10,000,000 |
+| **`postgres` (`p=4` `ctid`, `snappy`)** | **6.33** | **5.49** | **1,820,773** | 4 | 2 | 451.06 | 10,000,000 |
+| **`adbc` (`postgresql` v1.13.0, `p=1`, `zstd(3)`)** | 10.43 | 9.86 | 1,014,679 | 1 | 2 | **195.82** | 10,000,000 |
+| **`adbc` (`postgresql` v1.13.0, `p=4` `ctid`, `zstd(3)`)** | 15.37 | 14.69 | 680,804 | 4 | 2 | 226.81 | 10,000,000 |
+
+### Highlights (10M PostgreSQL Rows)
+
+- **Binary `COPY` → Arrow + `ctid` page partitioning (no PK required)**: Because `public.bench_orders` has no integer primary key, `PostgresDialect` automatically slices the `142,858` heap pages by physical `ctid` range (`p=4`). The pure-Rust `postgres` backend extracts 10M rows in **`6.81s` (`1,469,421 rows/s`)** with default `zstd(3)` compression, or **`5.49s` (`1,820,773 rows/s`)** with `snappy` (`1.65×` over single-stream ZSTD).
+- **Default `zstd(3)` cuts Delta storage by ~50%**: On `postgres p=4`, `zstd(3)` reduces output size from **`451.06 MB`** (`snappy`) down to **`226.77 MB`** with zero row loss and a single atomic Delta commit (`2` log versions).
+- **Why native `postgres p=4` beat `adbc p=4` (`2.16×`)**: In parallel partitioned mode, Delta schema initialization derives target Arrow column types (`Int64`, `Decimal128(38,10)`, `Utf8`) from catalog metadata. `PostgresConnector`'s binary `COPY` decoder (`PgRowBatchBuilder`) writes directly into those target Arrow arrays, hitting the zero-copy fast path, whereas ADBC `postgresql` v1.13.0 emits source-width arrays (`Int32`, `Decimal128(12,2)`, `Date32`, `FixedSizeBinary(16)` UUID) that require full-column normalization and UUID string formatting on 4 concurrent workers.
+
+---
+
+## Reproducing the Benchmarks
+
+### MSSQL + Airflow Benchmark
 
 See [`docs/AIRFLOW.md`](AIRFLOW.md#large-scale-benchmark-harness-scriptsbenchmark-airflowsh) for Compose prerequisites. Summary commands from the repository root (Linux / WSL Ubuntu):
 
@@ -76,4 +98,13 @@ ADBC_DRIVER=mssql \
 SQL_EXTRACTOR_PARTITIONS=4 \
 SQL_EXTRACTOR_TARGET_FILE_SIZE_MB=256 \
 ./scripts/benchmark-airflow.sh --skip-seed --orders-rows 100000000 --customer-rows 1000000 --runs 1
+```
+
+### PostgreSQL 10M Benchmark
+
+Run the standalone PostgreSQL comparison harness (`postgres` binary `COPY` vs `adbc postgresql`, `p=1` vs `p=4` `ctid`) from the repository root:
+
+```bash
+cargo build --release --features postgres,adbc,delta
+./scripts/benchmark-postgres.sh all
 ```

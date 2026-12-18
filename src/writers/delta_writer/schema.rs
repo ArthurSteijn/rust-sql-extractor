@@ -308,7 +308,49 @@ fn format_uuid_bytes(bytes: &[u8]) -> String {
     )
 }
 
-/// Normalize an incoming Arrow [`RecordBatch`] (e.g. from ADBC or Tiberius) so its schema,
+/// Convert an Arrow `List` / `LargeList` / `FixedSizeList` array column to compact UTF-8 JSON strings.
+fn list_array_to_json_strings(col: &Arc<dyn Array>, col_name: &str) -> Result<Arc<dyn Array>> {
+    use deltalake::arrow::json::WriterBuilder;
+    use deltalake::arrow::json::writer::LineDelimited;
+
+    let single_schema = Arc::new(Schema::new(vec![Field::new(
+        "item",
+        col.data_type().clone(),
+        true,
+    )]));
+    let single_batch = RecordBatch::try_new(single_schema, vec![col.clone()])?;
+    let mut buf = Vec::new();
+    {
+        let mut writer = WriterBuilder::new()
+            .with_explicit_nulls(true)
+            .build::<_, LineDelimited>(&mut buf);
+        writer.write(&single_batch)?;
+        writer.finish()?;
+    }
+    let text = String::from_utf8(buf).map_err(|e| {
+        anyhow::anyhow!(
+            "Failed to serialize Arrow list column '{}' to UTF-8 JSON: {}",
+            col_name,
+            e
+        )
+    })?;
+
+    let mut builder = StringBuilder::with_capacity(col.len(), col.len() * 16);
+    for (row_idx, line) in text.lines().enumerate() {
+        if col.is_null(row_idx) {
+            builder.append_null();
+            continue;
+        }
+        let parsed: serde_json::Value = serde_json::from_str(line)?;
+        match parsed.get("item") {
+            Some(serde_json::Value::Null) | None => builder.append_null(),
+            Some(val) => builder.append_value(serde_json::to_string(val)?),
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+/// Normalize an incoming Arrow [`RecordBatch`] (e.g. from ADBC or native DB builders) so its schema,
 /// field metadata, column order, and physical Arrow types match `delta_schema` exactly.
 pub(crate) fn normalize_record_batch_for_delta(
     batch: &RecordBatch,
@@ -356,6 +398,12 @@ pub(crate) fn normalize_record_batch_for_delta(
                 })
                 .collect();
             columns.push(Arc::new(formatted));
+        } else if matches!(
+            col.data_type(),
+            DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
+        ) && matches!(target_dt, DataType::Utf8)
+        {
+            columns.push(list_array_to_json_strings(col, target_field.name())?);
         } else {
             let casted = cast(col, target_dt).map_err(|e| {
                 anyhow::anyhow!(
@@ -546,5 +594,108 @@ mod tests {
             .downcast_ref::<StringArray>()
             .unwrap();
         assert_eq!(guid_arr.value(0), "01234567-89ab-cdef-0123-456789abcdef");
+    }
+
+    #[test]
+    fn test_normalize_record_batch_for_delta_adbc_postgres_types() {
+        use deltalake::arrow::array::{
+            Date32Array, ListBuilder, StringBuilder, StringViewArray, TimestampMicrosecondArray,
+        };
+        use deltalake::arrow::datatypes::TimeUnit;
+        use deltalake::kernel::StructField;
+
+        let mut list_builder = ListBuilder::new(StringBuilder::new());
+        list_builder.values().append_value("vip");
+        list_builder.values().append_value("math");
+        list_builder.append(true);
+        list_builder.append(false);
+        let list_arr = list_builder.finish();
+
+        let src_schema = Arc::new(Schema::new(vec![
+            Field::new("tags", list_arr.data_type().clone(), true),
+            Field::new("note", DataType::Utf8View, true),
+            Field::new("order_date", DataType::Date32, true),
+            Field::new(
+                "created_at",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
+        ]));
+
+        let src_batch = RecordBatch::try_new(
+            src_schema,
+            vec![
+                Arc::new(list_arr),
+                Arc::new(StringViewArray::from(vec![Some("hello"), None])),
+                Arc::new(Date32Array::from(vec![Some(20485), Some(20486)])),
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(1_700_000_000_000_000i64),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let delta_schema = StructType::try_new(vec![
+            StructField::new("tags", DeltaDataType::STRING, true),
+            StructField::new("note", DeltaDataType::STRING, true),
+            StructField::new("order_date", DeltaDataType::STRING, true),
+            StructField::new("created_at", DeltaDataType::STRING, true),
+        ])
+        .unwrap();
+
+        let normalized = normalize_record_batch_for_delta(&src_batch, &delta_schema).unwrap();
+        let tags = normalized
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(tags.value(0), r#"["vip","math"]"#);
+        assert!(tags.is_null(1));
+
+        let notes = normalized
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(notes.value(0), "hello");
+        assert!(notes.is_null(1));
+
+        let dates = normalized
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(dates.value(0), "2026-02-01");
+    }
+
+    #[test]
+    fn test_sql_type_to_delta_type_preserves_mssql_timestamp_and_postgres_variants() {
+        // MSSQL legacy rowversion alias ("timestamp") must stay Binary
+        assert_eq!(
+            sql_type_to_delta_type("timestamp"),
+            DeltaDataType::Primitive(PrimitiveType::Binary)
+        );
+        // Postgres information_schema emits explicit timezone qualifiers -> String
+        assert_eq!(
+            sql_type_to_delta_type("timestamp without time zone"),
+            DeltaDataType::Primitive(PrimitiveType::String)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("timestamp with time zone"),
+            DeltaDataType::Primitive(PrimitiveType::String)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("uuid"),
+            DeltaDataType::Primitive(PrimitiveType::String)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("jsonb"),
+            DeltaDataType::Primitive(PrimitiveType::String)
+        );
+        assert_eq!(
+            sql_type_to_delta_type("ARRAY"),
+            DeltaDataType::Primitive(PrimitiveType::String)
+        );
     }
 }

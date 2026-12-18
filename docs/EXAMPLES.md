@@ -51,6 +51,7 @@ sql-extractor extract \
   --concurrency 4 \
   --partitions 8 \
   --target-file-size-mb 256 \
+  --parquet-compression zstd \
   --track-deletes \
   --auto-reseed-on-gap
 
@@ -92,9 +93,12 @@ sql-extractor schedule --api --port 8080 --catalog-dir ./catalog --output ./outp
 With `--connector auto` (the default), the connection string scheme automatically picks the native backend (`postgres://`, `postgresql://`, `dbname=...`, `mysql://`, `mariadb://`, `sqlite://`, `sqlite:`):
 
 ```bash
-# PostgreSQL
+# PostgreSQL (native binary COPY -> Arrow streaming + ctid heap-page partitioning for --partitions > 1)
 sql-extractor metadata --connection "postgres://user:pass@localhost:5432/mydb"
-sql-extractor extract  --connection "$POSTGRES_CONN" --tables "public.customers,public.orders" --format delta
+sql-extractor extract  --connection "$POSTGRES_CONN" --tables "public.customers,public.orders" --partitions 4 --format delta
+
+# PostgreSQL via ADBC driver (`dbc install postgresql`)
+sql-extractor extract  --connector adbc --adbc-driver postgresql --connection "postgresql://user:pass@localhost:5432/mydb" --tables "public.orders" --partitions 4 --format delta
 
 # MySQL / MariaDB
 sql-extractor advise   --connection "mysql://user:pass@localhost:3306/mydb"
@@ -105,11 +109,30 @@ sql-extractor metadata --connection "sqlite:///path/to/app.sqlite"
 sql-extractor extract  --connection "sqlite:///path/to/app.sqlite" --tables "main.customers" --format delta
 ```
 
+### 1E. Structured Logging, Run Summaries & Azure Telemetry
+
+```bash
+# JSON console logs, local JSONL log file, and local RunSummary JSON
+sql-extractor \
+  --log-format json \
+  --log-file ./logs/extractor.jsonl \
+  extract --schedule hourly --summary-file ./logs/summary.json
+
+# Stream partitioned gzipped JSONL logs + summary to Azure Storage and telemetry to Application Insights
+sql-extractor \
+  --log-storage-uri "https://myacct.blob.core.windows.net/logs/sql-extractor" \
+  --log-storage-gzip \
+  --appinsights-connection-string "$APPLICATIONINSIGHTS_CONNECTION_STRING" \
+  extract --output "abfss://raw@myacct.dfs.core.windows.net/saleslt" --summary-file "abfss://logs@myacct.dfs.core.windows.net/summaries/"
+```
+
+See [Logging, Run Summaries & Azure Telemetry](LOGGING.md) for Application Insights KQL queries and Log Analytics DCE/DCR schemas.
+
 ---
 
 ## Level 2 — Airflow & Container Usage
 
-The pre-built headless image (`ghcr.io/arthursteijn/sql-extractor:0.4.0`) compiles `--no-default-features --features mssql,postgres,mysql,sqlite,delta` by default with no Node.js or UI overhead and runs as non-root `uid 10001`. To build a slimmer single-DB image or include ADBC, override `CARGO_FEATURES` at build time (e.g. `--build-arg CARGO_FEATURES="mssql,delta"`).
+The pre-built headless image (`ghcr.io/arthursteijn/sql-extractor:0.5.0`) compiles `--no-default-features --features mssql,postgres,mysql,sqlite,delta,azure-logs,azure-storage-logs` by default with no Node.js or UI overhead and runs as non-root `uid 10001`. To build a slimmer single-DB image or include ADBC, override `CARGO_FEATURES` at build time (e.g. `--build-arg CARGO_FEATURES="mssql,delta"`).
 
 ### 2A. Local One-Shot Docker Container
 
@@ -120,7 +143,7 @@ docker run --rm \
   -e MSSQL_CONN="$MSSQL_CONN" \
   -v "$(pwd)/catalog:/var/lib/sql-extractor/catalog" \
   -v "$(pwd)/output:/var/lib/sql-extractor/output" \
-  ghcr.io/arthursteijn/sql-extractor:0.4.0 \
+  ghcr.io/arthursteijn/sql-extractor:0.5.0 \
   extract --format delta --batch-size 50000 --concurrency 4
 ```
 

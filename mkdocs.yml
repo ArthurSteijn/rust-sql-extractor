@@ -54,6 +54,7 @@ nav:
     - Methods Details: EXTRACTION_METHODS.md
   - Catalog: CATALOG.md
   - Schedules: SCHEDULES.md
+  - Logging & Azure Telemetry: LOGGING.md
   - Airflow & Containers: AIRFLOW.md
   - Examples: EXAMPLES.md
   - Advanced:

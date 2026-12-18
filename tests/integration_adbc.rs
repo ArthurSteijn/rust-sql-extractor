@@ -48,3 +48,60 @@ async fn adbc_live_extract_to_delta() -> Result<()> {
     assert!(rows > 0, "Expected non-zero rows from {}", table);
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "Requires installed ADBC postgresql driver (`dbc install postgresql`) and live POSTGRES_CONN"]
+async fn adbc_postgres_live_extract_and_ctid_partitioning() -> Result<()> {
+    use rust_sql_extractor::data_extractor::{DataExtractor, ExtractionOptions};
+    use rust_sql_extractor::extraction_advisor::{ExtractionStrategy, TableExtractionAdvice};
+    use rust_sql_extractor::metadata_extractor::MetadataExtractor;
+
+    let pg_uri = std::env::var("POSTGRES_CONN")?;
+    let pg_driver = std::env::var("ADBC_PG_DRIVER").unwrap_or_else(|_| "postgresql".to_string());
+    let adbc_conn_str = format!("driver={};uri={}", pg_driver, pg_uri);
+    let connector = AdbcConnector::from_connection_string(&adbc_conn_str, None)?;
+    assert_eq!(connector.dialect().name(), "postgres");
+    assert!(connector.dialect().supports_ctid_partitioning());
+
+    let table =
+        std::env::var("ADBC_PG_TABLE").unwrap_or_else(|_| "public.bench_orders".to_string());
+    let (schema, tbl_name) = table.split_once('.').unwrap_or(("public", &table));
+
+    let cols = MetadataExtractor::new(&connector)
+        .get_columns(schema, tbl_name)
+        .await?;
+    assert!(!cols.is_empty(), "Expected metadata columns for {}", table);
+
+    let out_dir = std::env::temp_dir().join(format!(
+        "adbc_pg_ctid_delta_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = tokio::fs::remove_dir_all(&out_dir).await;
+    tokio::fs::create_dir_all(&out_dir).await?;
+
+    let advice = TableExtractionAdvice {
+        schema: schema.to_string(),
+        table: tbl_name.to_string(),
+        strategy: ExtractionStrategy::FullExtract,
+        primary_key_columns: vec![],
+        recommendation_summary: String::new(),
+        columns: cols,
+        use_hashing: false,
+    };
+
+    let extractor = DataExtractor::new(&connector, out_dir.to_string_lossy());
+    let opts = ExtractionOptions {
+        batch_size: 10_000,
+        partitions: 4,
+        ..Default::default()
+    };
+    let result = extractor.extract_table(&advice, None, &opts).await?;
+    let _ = tokio::fs::remove_dir_all(&out_dir).await;
+
+    assert!(
+        result.rows_extracted > 0,
+        "Expected rows extracted from {}",
+        table
+    );
+    Ok(())
+}

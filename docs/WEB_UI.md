@@ -50,7 +50,7 @@ Navigate to `http://localhost:8080` (or your custom port).
 - **Metadata display** — Primary keys, recommendation summary, timestamps
 - **Data Preview** — Toggle between Source database and Target (extracted Delta table), inspect the `[source]`/`[target]` reference and executed query, and filter rows server-side with AST-validated WHERE predicates
 - **Extractions Tab** — View per-table run history (status, strategy, row counts, duration, and SQL query)
-- **Run Options** — Configure `batch_size`, `concurrency`, `partitions` (`1..=32`), `target_file_size_mb` (`0..=4096`), `force_full`, `track_deletes`, and `auto_reseed_on_gap` before triggering a run from the header (or via `POST /api/runs/start` `options`)
+- **Run Options** — Configure `batch_size`, `concurrency`, `partitions` (`1..=32`), `target_file_size_mb` (`0..=4096`), `parquet_compression` (`zstd`, `zstd(1..=22)`, `snappy`, `gzip`, `lz4`, `uncompressed`), `force_full`, `track_deletes`, and `auto_reseed_on_gap` before triggering a run from the header (or via `POST /api/runs/start` `options`)
 
 ### Actions
 - **Refresh** — Re-scan database and update catalog with latest metadata
@@ -113,6 +113,10 @@ Invoke-RestMethod http://localhost:8080/api/catalog/refresh -Method Post
 | `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `adbc`) |
 | `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
 | `--catalog-dir` | `./catalog` | Catalog storage directory |
+| `--log-format` | `text` (`$SQL_EXTRACTOR_LOG_FORMAT`) | Console log format (`text`, `json`) |
+| `--log-file` | unset (`$SQL_EXTRACTOR_LOG_FILE`) | Append structured JSONL logs to a local file |
+
+See [Logging, Run Summaries & Azure Telemetry](LOGGING.md) for optional `--appinsights-connection-string`, `--log-analytics-*`, and `--log-storage-*` global flags.
 
 ## Architecture
 

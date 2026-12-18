@@ -788,6 +788,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pg_conn.dialect().name(), "postgres");
+        assert!(pg_conn.dialect().supports_ctid_partitioning());
         assert_eq!(
             pg_conn
                 .dialect()

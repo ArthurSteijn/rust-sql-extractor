@@ -610,3 +610,109 @@ async fn test_postgres_delta_e2e_watermark_filter_hash_and_empty() -> Result<()>
 
     Ok(())
 }
+
+#[cfg(feature = "delta")]
+#[tokio::test]
+async fn test_postgres_binary_copy_arrow_and_ctid_partitioned_delta_e2e() -> Result<()> {
+    use deltalake::arrow::array::Int64Array;
+    use deltalake::datafusion::prelude::SessionContext;
+    use rust_sql_extractor::catalog::Catalog;
+    use rust_sql_extractor::data_extractor::{DataExtractor, ExtractionOptions};
+    use rust_sql_extractor::writers::delta_writer::path_to_url;
+
+    let Some(conn_str) = postgres_conn_or_skip() else {
+        return Ok(());
+    };
+    let _guard = PG_TEST_LOCK.lock().await;
+
+    let connector = PostgresConnector::new(conn_str);
+    reset_and_seed_sales_schema(&connector).await?;
+
+    // 1. Direct Arrow RecordBatch extraction via PGCOPY across all seeded types
+    let mut arrow_stream = connector
+        .extract_table_record_batches("sales.customers", 1)
+        .expect("PostgresConnector supports native Arrow stream");
+    let mut total_arrow_rows = 0usize;
+    while let Some(rb) = arrow_stream.next().await {
+        let batch = rb?;
+        assert_eq!(batch.num_rows(), 1);
+        total_arrow_rows += batch.num_rows();
+    }
+    assert_eq!(total_arrow_rows, 2);
+
+    // 2. Empty table returns cleanly with 0 rows
+    let mut empty_stream = connector
+        .extract_table_record_batches("sales.empty_events", 100)
+        .unwrap();
+    let mut empty_rows = 0usize;
+    while let Some(rb) = empty_stream.next().await {
+        empty_rows += rb?.num_rows();
+    }
+    assert_eq!(empty_rows, 0);
+
+    // 3. Seed multi-page heap table without integer PK and run p=4 ctid + binary COPY -> Delta
+    exec_sql(
+        &connector,
+        r#"
+        CREATE TABLE sales.ctid_events (
+            event_uid UUID NOT NULL,
+            payload TEXT NOT NULL
+        )
+        "#,
+    )
+    .await?;
+    exec_sql(
+        &connector,
+        r#"
+        INSERT INTO sales.ctid_events
+        SELECT md5(g::text)::uuid, repeat('x', 200)
+        FROM generate_series(1, 5000) AS g
+        "#,
+    )
+    .await?;
+
+    let root = common::create_test_output_dir("pg_ctid_bin_copy").await?;
+    let _ = fs::remove_dir_all(&root).await;
+    fs::create_dir_all(&root).await?;
+    let out_dir = root.join("output");
+    let cat_dir = root.join("catalog");
+
+    let mut cat = Catalog::new(&cat_dir);
+    cat.refresh(&connector).await?;
+    let entry = cat.find("sales", "ctid_events").unwrap().clone();
+
+    let extractor = DataExtractor::new(&connector, out_dir.to_string_lossy());
+    let res = extractor
+        .extract_from_catalog(
+            &entry,
+            &ExtractionOptions {
+                batch_size: 1_000,
+                partitions: 4,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(res.rows_extracted, 5_000);
+    assert!(
+        res.query.contains("ctid"),
+        "Expected ctid partitioning summary in query, got: {}",
+        res.query
+    );
+
+    let url = path_to_url(&out_dir.join("sales").join("ctid_events").to_string_lossy())?;
+    let table = deltalake::open_table(url).await?;
+    let ctx = SessionContext::new();
+    table.update_datafusion_session(&ctx.state())?;
+    ctx.register_table("t", table.table_provider().await?)?;
+    let batches = ctx.sql("SELECT COUNT(*) FROM t").await?.collect().await?;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    let _ = fs::remove_dir_all(&root).await;
+    assert_eq!(count, 5_000);
+
+    Ok(())
+}
