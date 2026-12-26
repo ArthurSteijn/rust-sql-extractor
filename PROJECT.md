@@ -2,7 +2,7 @@
 
 Purpose
 -------
-rust-sql-extractor is a Rust library, CLI, and Web UI focused on extracting structured data from relational databases (**Microsoft SQL Server**, **PostgreSQL**, **MySQL / MariaDB**, and **SQLite**, plus dynamic **Apache Arrow ADBC** drivers). Downstream use-cases include data migration, sampling, schema discovery, and exporting data into analysis-friendly formats (Delta Lake, Parquet, CSV, JSON Lines). Support for additional databases (such as Oracle) can be added cleanly behind the `Connector` and `SqlDialect` traits.
+rust-sql-extractor is a Rust library, CLI, and Web UI focused on extracting structured data from relational databases (**Microsoft SQL Server**, **PostgreSQL**, **MySQL / MariaDB**, **SQLite**, and **Oracle**, plus dynamic **Apache Arrow ADBC** drivers). Downstream use-cases include data migration, sampling, schema discovery, and exporting data into analysis-friendly formats (Delta Lake, Parquet, CSV, JSON Lines). Support for additional databases can be added cleanly behind the `Connector` and `SqlDialect` traits.
 
 High-level idea
 ----------------
@@ -31,7 +31,7 @@ Data Extraction
 
 Feature List
 ------------
-- **Multi-Database Connectivity**: Native async/bundled connectors behind Cargo feature flags — **MSSQL** (`tiberius`, `mssql`), **PostgreSQL** (`tokio-postgres` + `rustls`, `postgres`), **MySQL / MariaDB** (`mysql_async` + `rustls`, `mysql`), and **SQLite** (bundled `rusqlite`, `sqlite`) — plus dynamic **Apache Arrow ADBC** streaming (`adbc`), coordinated via `SqlDialect`.
+- **Multi-Database Connectivity**: Native async/bundled/Thin connectors behind Cargo feature flags — **MSSQL** (`tiberius`, `mssql`), **PostgreSQL** (`tokio-postgres` + `rustls`, `postgres`), **MySQL / MariaDB** (`mysql_async` + `rustls`, `mysql`), **SQLite** (bundled `rusqlite`, `sqlite`), and **Oracle** (pure-Rust `oracledb` Thin driver + `rustls`, `oracle`, zero Instant Client) — plus dynamic **Apache Arrow ADBC** streaming (`adbc`), coordinated via `SqlDialect`.
 - **Schema Discovery & Metadata**: Automatic inspection of tables and columns; extraction of names, types, and nullability.
 - **Enhanced Schema Discovery**: Extraction of primary keys, foreign keys, indexes, CDC status, and Change Tracking status via dedicated `MetadataExtractor` methods.
 - **Reliable Data Extraction**: Streamed, batched extraction (`extract_table_batches`) to minimize memory usage and source system load.
@@ -124,33 +124,34 @@ To Do List
   - [x] PostgreSQL physical `ctid` heap-page parallel partitioning (`PostgresDialect` + `partitioning.rs`) shared by `PostgresConnector` and `AdbcConnector`, plus ADBC PostgreSQL Arrow batch normalization (`schema.rs`).
   - [x] Pure-Rust `PostgresConnector` binary `COPY (...) TO STDOUT (FORMAT binary)` direct-to-Arrow streaming (`postgres_arrow.rs` / `supports_arrow_stream() -> true`).
   - [x] True incremental hash-diff merge for `FullExtract` + `use_hashing: true` (`hash_diff.rs`, skipping unchanged rows and supporting `--track-deletes`).
-  - [x] End-to-end 100M MSSQL Orders (`491,586 rows/s` Tiberius `p=4`, `355,187 rows/s` ADBC `p=4`), 1M Customer Hash Full Airflow, and 10M PostgreSQL 17 `bench_orders` (`1,469,421 rows/s` `zstd(3)`, `1,820,773 rows/s` `snappy` via binary `COPY` + `ctid` `p=4`) benchmarks ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+  - [x] End-to-end 100M MSSQL Orders (`491,586 rows/s` Tiberius `p=4`, `355,187 rows/s` ADBC `p=4`), 1M Customer Hash Full Airflow, 10M PostgreSQL 17 `bench_orders` (`1,469,421 rows/s` `zstd(3)`, `1,820,773 rows/s` `snappy` via binary `COPY` + `ctid` `p=4`), and 10M Oracle 26ai Free `BENCH_ORDERS` (`1,553,632 rows/s` default / `1,593,069 rows/s` tuned `zstd(3)`, `1,606,095 rows/s` `snappy` via `oracledb` Thin + `ROWID` `p=4`) benchmarks ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 - **CI/CD**
   - [ ] Add GitHub Actions for CI/CD.
     -[ ] CI test: test, build, install, connect to MSSQL, extract metadata, extract data, upsert demo db, extract data, compare rows
 - **Expanded Database Support**
   - [x] Implement native PostgreSQL, MySQL/MariaDB, and SQLite connectors + `SqlDialect` abstraction.
-  - [ ] Implement connector for Oracle.
+  - [x] Implement connector for Oracle (`oracledb` Thin driver, `OracleDialect`, Arrow 59 fast path, `ROWID` / `NUMBER(p,0)` PK partitioning).
 
 Project conventions and structure
 ---------------------------------
-- **Repository layout**: `Cargo.toml`, `src/` (`catalog.rs`, `azure_storage.rs`, `connectors/` with `dialect.rs` + `mssql_dialect.rs` + `postgres_dialect.rs` + `mysql_dialect.rs` + `sqlite_dialect.rs` + `tiberius_connector.rs` + `postgres_connector.rs` + `mysql_connector.rs` + `sqlite_connector.rs` + `adbc_connector.rs`, `data_extractor/` split into `full.rs`/`cdc.rs`/`change_tracking.rs`/`watermark.rs`/`hashing.rs`, `filter.rs`, `logging/` with `file_sink.rs`/`summary.rs`/`app_insights.rs`/`log_analytics_dcr.rs`/`azure_auth.rs`/`azure_storage_sink.rs`, `metadata_extractor.rs`, `extraction_advisor.rs`, `schedule.rs`, `storage_io.rs`, `types.rs` with `TypedRow`/`CellValue`, `writers/delta_writer/` split into `schema.rs`/`merge.rs`/`checkpoint.rs`, and `src/bin/sql-extractor/` CLI + Axum API), `ui-react/` (React 19 + TypeScript UI compiled to `ui/dist/`), `tests/` (integration tests), `docs/` (documentation), `.env.example` (sample config).
+- **Repository layout**: `Cargo.toml`, `src/` (`catalog.rs`, `azure_storage.rs`, `connectors/` with `dialect.rs` + `mssql_dialect.rs` + `postgres_dialect.rs` + `mysql_dialect.rs` + `sqlite_dialect.rs` + `oracle_dialect.rs` + `tiberius_connector.rs` + `postgres_connector.rs` + `postgres_arrow.rs` + `mysql_connector.rs` + `sqlite_connector.rs` + `oracle_connector.rs` + `oracle_arrow.rs` + `adbc_connector.rs`, `data_extractor/` split into `full.rs`/`cdc.rs`/`change_tracking.rs`/`watermark.rs`/`hashing.rs`/`partitioning.rs`, `filter.rs`, `logging/` with `file_sink.rs`/`summary.rs`/`app_insights.rs`/`log_analytics_dcr.rs`/`azure_auth.rs`/`azure_storage_sink.rs`, `metadata_extractor.rs`, `extraction_advisor.rs`, `schedule.rs`, `storage_io.rs`, `types.rs` with `TypedRow`/`CellValue`, `writers/delta_writer/` split into `schema.rs`/`merge.rs`/`checkpoint.rs`, and `src/bin/sql-extractor/` CLI + Axum API), `ui-react/` (React 19 + TypeScript UI compiled to `ui/dist/`), `tests/` (integration tests), `docs/` (documentation), `.env.example` (sample config).
 - **Edition**: 2024 (with `rust-toolchain.toml`).
-- **Dependencies**: `tokio` (async runtime), `tiberius` (`0.13`, `mssql`), `tokio-postgres` (`0.7`, `postgres`), `mysql_async` (`0.37`, `mysql`), `rusqlite` (`0.43`, `sqlite`), `adbc_core`/`adbc_driver_manager` (`0.25.0`, `adbc`), `deltalake` (`1.1`, `delta`), `reqwest`/`flate2` (`azure-logs`), `object_store`/`url`/`flate2` (`azure-storage-logs`), `axum` (`0.8`, `ui`), `serde_json`, `chrono`, `rust_decimal`, `anyhow`, `async-trait`, `sha2`.
+- **Dependencies**: `tokio` (async runtime), `tiberius` (`0.13`, `mssql`), `tokio-postgres` (`0.7`, `postgres`), `mysql_async` (`0.37`, `mysql`), `rusqlite` (`0.43`, `sqlite`), `oracledb` (`26.0.0-beta.7`, `oracle`, default features — never enable `oracledb/arrow`), `adbc_core`/`adbc_driver_manager` (`0.25.0`, `adbc`), `deltalake` (`1.1`, `delta`), `reqwest`/`flate2` (`azure-logs`), `object_store`/`url`/`flate2` (`azure-storage-logs`), `axum` (`0.8`, `ui`), `serde_json`, `chrono`, `rust_decimal`, `anyhow`, `async-trait`, `sha2`.
 - **Security & State**: Web UI / API enforces localhost `Host` header validation (DNS-rebinding protection), per-session `X-Api-Token` / `Bearer` token authentication, AST-validated `custom_filter` predicates, atomic JSON writes under `.catalog.lock`, and Delta-log state checkpoints (`rust_sql_extractor.state`).
 - **Features**:
   - `mssql` — gates `TiberiusConnector` and MSSQL TDS dependencies
   - `postgres` — gates `PostgresConnector` (`tokio-postgres` + `rustls`)
   - `mysql` — gates `MysqlConnector` (`mysql_async` + `rustls`)
   - `sqlite` — gates `SqliteConnector` (bundled `rusqlite`)
+  - `oracle` — gates `OracleConnector` (pure-Rust `oracledb` Thin driver + `rustls`)
   - `adbc` — gates `AdbcConnector` (`adbc_core` / `adbc_driver_manager`)
   - `delta` — gates `DeltaWriter` and `deltalake` dependencies
   - `azure-logs` — gates Azure Application Insights Track v2 and Azure Monitor Log Analytics DCE+DCR log sinks
   - `azure-storage-logs` — gates partitioned JSONL log blobs (`--log-storage-uri`) and remote Azure Storage `--summary-file` uploads via `object_store`
   - `ui` — gates the web UI, schedule API, ADBC runtime switching, and cron scheduler
-- **Secrets**: never commit credentials. Use `.env` for local development (do not commit `.env`, only `.env.example`). Pass credentials via `MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `SQLITE_CONN`, or `DATABASE_URL` environment variables.
-- **Testing**: unit tests for types and mock connector; self-contained SQLite E2E tests (`integration_sqlite.rs`); database integration tests for MSSQL (`MSSQL_CONN`), PostgreSQL (`POSTGRES_CONN`), MySQL (`MYSQL_CONN`), and ADBC (`ADBC_CONN`).
-- **CI**: runs `cargo fmt -- --check`, `cargo clippy --all-targets --all-features -- -D warnings` + per-DB feature clippy, feature matrix checks, `cargo test --lib --bins --all-features`, `cargo-deny` advisory checks, `ui-react` `npm audit` + lint + build + `ui/dist` sync check, and service-container E2E integration tests (`mssql`, `postgres`, `mysql`, `sqlite`).
+- **Secrets**: never commit credentials. Use `.env` for local development (do not commit `.env`, only `.env.example`). Pass credentials via `MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `SQLITE_CONN`, `ORACLE_CONN`, or `DATABASE_URL` environment variables.
+- **Testing**: unit tests for types and mock connector; self-contained SQLite E2E tests (`integration_sqlite.rs`); database integration tests for MSSQL (`MSSQL_CONN`), PostgreSQL (`POSTGRES_CONN`), MySQL (`MYSQL_CONN`), Oracle (`ORACLE_CONN`), and ADBC (`ADBC_CONN`).
+- **CI**: runs `cargo fmt -- --check`, `cargo clippy --all-targets --all-features -- -D warnings` + per-DB feature clippy, feature matrix checks, `cargo test --lib --bins --all-features`, `cargo-deny` advisory checks, `ui-react` `npm audit` + lint + build + `ui/dist` sync check, and service-container E2E integration tests (`mssql`, `postgres`, `mysql`, `sqlite`, `oracle`).
 
 Development workflow
 -------------------

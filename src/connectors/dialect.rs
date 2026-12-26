@@ -2,6 +2,14 @@ use crate::connectors::mssql_dialect::MSSQL_DIALECT;
 use crate::extraction_advisor::WatermarkType;
 use anyhow::Result;
 
+/// Physical block boundary used for Oracle `ROWID` range partitioning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowidBound {
+    pub data_object_id: u64,
+    pub relative_fno: u64,
+    pub block_id: u64,
+}
+
 /// Database-specific SQL dialect abstraction for identifier quoting,
 /// literal escaping, metadata discovery, and strategy query generation.
 pub trait SqlDialect: Send + Sync {
@@ -165,6 +173,33 @@ pub trait SqlDialect: Send + Sync {
     ) -> Result<String> {
         anyhow::bail!(
             "ctid page partitioning is not supported by dialect '{}'",
+            self.name()
+        )
+    }
+
+    /// Whether this engine supports Oracle physical `ROWID` extent/block range partitioning.
+    fn supports_rowid_partitioning(&self) -> bool {
+        false
+    }
+
+    /// Build a query returning ordered physical extent rows
+    /// (`data_object_id`, `relative_fno`, `block_id`, `blocks`) for `ROWID` range splitting.
+    /// Returns `Ok(None)` when unsupported.
+    fn build_rowid_extents_query(&self, _schema: &str, _table: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Build a physical `ROWID` range `SELECT * FROM <table> WHERE ...` query.
+    fn build_rowid_range_query(
+        &self,
+        _schema: &str,
+        _table: &str,
+        _start: RowidBound,
+        _end_exclusive: Option<RowidBound>,
+        _base_where: Option<&str>,
+    ) -> Result<String> {
+        anyhow::bail!(
+            "ROWID range partitioning is not supported by dialect '{}'",
             self.name()
         )
     }
@@ -398,6 +433,27 @@ mod tests {
         assert!(
             MSSQL_DIALECT
                 .build_ctid_range_query("dbo", "Orders", 0, Some(10), None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_default_dialect_does_not_support_rowid_partitioning() {
+        assert!(!MSSQL_DIALECT.supports_rowid_partitioning());
+        assert_eq!(
+            MSSQL_DIALECT
+                .build_rowid_extents_query("dbo", "Orders")
+                .unwrap(),
+            None
+        );
+        let bound = RowidBound {
+            data_object_id: 100,
+            relative_fno: 1,
+            block_id: 10,
+        };
+        assert!(
+            MSSQL_DIALECT
+                .build_rowid_range_query("dbo", "Orders", bound, None, None)
                 .is_err()
         );
     }

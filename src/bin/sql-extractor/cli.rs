@@ -9,7 +9,7 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
 
-    /// Database connection string (or set MSSQL_CONN / POSTGRES_CONN / MYSQL_CONN / SQLITE_CONN / DATABASE_URL)
+    /// Database connection string (or set MSSQL_CONN / POSTGRES_CONN / MYSQL_CONN / SQLITE_CONN / ORACLE_CONN / DATABASE_URL)
     #[arg(long, global = true, env = "MSSQL_CONN", hide_env_values = true)]
     pub connection: Option<String>,
 
@@ -21,7 +21,7 @@ pub struct Cli {
     #[arg(long, global = true, default_value = "./catalog")]
     pub catalog_dir: PathBuf,
 
-    /// Connector backend: auto, tiberius, postgres, mysql, sqlite, adbc
+    /// Connector backend: auto, tiberius, postgres, mysql, sqlite, oracle, adbc
     #[arg(
         long,
         global = true,

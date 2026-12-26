@@ -1,6 +1,7 @@
 pub mod dialect;
 pub mod mssql_dialect;
 pub mod mysql_dialect;
+pub mod oracle_dialect;
 pub mod postgres_dialect;
 pub mod sqlite_dialect;
 
@@ -13,6 +14,10 @@ pub use mssql_dialect::{
 pub use mysql_dialect::{
     MYSQL_DIALECT, MysqlDialect, mysql_format_watermark_literal, mysql_quote_identifier_segment,
     mysql_quote_table_identifier,
+};
+pub use oracle_dialect::{
+    ORACLE_DIALECT, OracleDialect, oracle_format_watermark_literal,
+    oracle_quote_identifier_segment, oracle_quote_table_identifier,
 };
 pub use postgres_dialect::{
     POSTGRES_DIALECT, PostgresDialect, pg_format_watermark_literal, pg_quote_identifier_segment,
@@ -225,6 +230,12 @@ pub mod mysql_connector;
 
 #[cfg(feature = "sqlite")]
 pub mod sqlite_connector;
+
+#[cfg(feature = "oracle")]
+pub mod oracle_connector;
+
+#[cfg(all(feature = "oracle", any(feature = "delta", feature = "adbc")))]
+pub mod oracle_arrow;
 
 #[cfg(feature = "adbc")]
 pub mod adbc_connector;

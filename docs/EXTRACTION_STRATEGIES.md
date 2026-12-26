@@ -13,13 +13,13 @@ This document explains the three data extraction strategies supported by rust-sq
 
 ### Database Compatibility
 
-| Strategy | SQL Server (MSSQL) | PostgreSQL | MySQL / MariaDB | SQLite |
-|----------|--------------------|------------|-----------------|--------|
-| **CDC** (`Cdc`) | Yes | — | — | — |
-| **Change Tracking** (`ChangeTracking`) | Yes | — | — | — |
-| **Watermark** (`Watermark`) | Yes | Yes | Yes | Yes |
-| **Full Extract** (`FullExtract`) | Yes | Yes | Yes | Yes |
-| **Full + Row-Hash Merge** (`use_hashing`) | Yes *(with PK)* | Yes *(with PK)* | Yes *(with PK)* | Yes *(with PK)* |
+| Strategy | SQL Server (MSSQL) | PostgreSQL | MySQL / MariaDB | SQLite | Oracle |
+|----------|--------------------|------------|-----------------|--------|--------|
+| **CDC** (`Cdc`) | Yes | — | — | — | — |
+| **Change Tracking** (`ChangeTracking`) | Yes | — | — | — | — |
+| **Watermark** (`Watermark`) | Yes | Yes | Yes | Yes | Yes *(DateTime / Identity)* |
+| **Full Extract** (`FullExtract`) | Yes | Yes | Yes | Yes | Yes |
+| **Full + Row-Hash Merge** (`use_hashing`) | Yes *(with PK)* | Yes *(with PK)* | Yes *(with PK)* | Yes *(with PK)* | Yes *(with PK)* |
 
 ---
 
@@ -306,7 +306,10 @@ When `reset_extraction_state()` is called:
 **Result**: True incremental hash-diff deduplication without needing CDC/CT.
 
 ### Intra-Table Parallel Range Partitioning (`--partitions`)
-For `FullExtract` (including initial `force_full` baselines and `custom_filter` runs without row hashing), setting `--partitions N` (`1..=32`) automatically splits tables with a single integer primary key across `N` non-overlapping PK ranges (`MIN(pk)..=MAX(pk)`), streams each range concurrently into parallel `RecordBatchWriter`s, and commits all Parquet files atomically in a single Delta transaction. Non-eligible tables fall back transparently to single-stream extraction.
+For `FullExtract` (including initial `force_full` baselines and `custom_filter` runs without row hashing), setting `--partitions N` (`1..=32`) automatically splits eligible tables across `N` non-overlapping ranges and commits all Parquet files atomically in a single Delta transaction:
+- **PostgreSQL**: physical `ctid` heap-page ranges (`relkind = 'r'`), falling back to single integer PK ranges.
+- **Oracle**: physical `ROWID` block ranges (`DBA_EXTENTS` + `ALL_OBJECTS` + `ALL_TABLES` + `DBMS_ROWID.ROWID_CREATE`) on heap-organized tables (`IOT_TYPE IS NULL`, `CLUSTER_NAME IS NULL`, excluding external tables), with the final range left open-ended (`ROWID >= ...`). Requires `SELECT ON SYS.DBA_EXTENTS` (or `SELECT_CATALOG_ROLE`); automatically falls back cleanly to single integer / `NUMBER(p,0)` (`1 <= p <= 18`) PK ranges or single-stream full extract if the privilege is unavailable or the table is ineligible.
+- **Other engines / fallback**: single integer PK ranges (`MIN(pk)..=MAX(pk)`). Non-eligible tables fall back transparently to single-stream extraction.
 
 ---
 

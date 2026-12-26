@@ -78,7 +78,7 @@ Each entry in `entries.json` represents one table:
 | `schema` | Database schema name |
 | `table` | Table name |
 | `primary_key_columns` | List of primary key column names |
-| `row_count` | Approximate source row count (`sys.partitions`) |
+| `row_count` | Approximate source row count (`sys.partitions` on MSSQL, `ALL_TABLES.NUM_ROWS` on Oracle, etc.) |
 | `strategy` | Extraction strategy (see below) |
 | `recommendation_summary` | Human-readable strategy explanation |
 | `last_refreshed` | Timestamp of last catalog refresh |
@@ -160,7 +160,7 @@ The catalog advisor automatically selects the best strategy:
 |----------|-----------|---------------|
 | `Cdc` | CDC enabled on table | Last LSN |
 | `ChangeTracking` | CT enabled on table | Last version |
-| `Watermark` | Identity/DateTime/RowVersion column found | Last value |
+| `Watermark` | Identity/DateTime/RowVersion column found *(Oracle: Identity/DateTime; `ALL_USERS.ORACLE_MAINTAINED = 'N'`)* | Last value |
 | `FullExtract` | No incremental method available | Completed flag |
 
 ### Strategy JSON Examples

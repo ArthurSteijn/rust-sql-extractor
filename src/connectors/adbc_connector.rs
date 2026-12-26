@@ -1,5 +1,6 @@
 use crate::connectors::mssql_dialect::MSSQL_DIALECT;
 use crate::connectors::mysql_dialect::MYSQL_DIALECT;
+use crate::connectors::oracle_dialect::ORACLE_DIALECT;
 use crate::connectors::postgres_dialect::POSTGRES_DIALECT;
 use crate::connectors::sqlite_dialect::SQLITE_DIALECT;
 use crate::connectors::{Connector, SqlDialect};
@@ -345,6 +346,11 @@ impl Connector for AdbcConnector {
             &MYSQL_DIALECT
         } else if driver_lower.contains("sqlite") || uri_lower.starts_with("sqlite:") {
             &SQLITE_DIALECT
+        } else if driver_lower.contains("oracle")
+            || uri_lower.starts_with("oracle://")
+            || uri_lower.starts_with("oracles://")
+        {
+            &ORACLE_DIALECT
         } else {
             &MSSQL_DIALECT
         }
@@ -835,6 +841,21 @@ mod tests {
                 .quote_table_identifier("main.orders")
                 .unwrap(),
             "\"main\".\"orders\""
+        );
+
+        let oracle_conn = AdbcConnector::from_connection_string(
+            "driver=oracle;uri=oracle://user:pw@localhost:1521/FREEPDB1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(oracle_conn.dialect().name(), "oracle");
+        assert!(oracle_conn.dialect().supports_rowid_partitioning());
+        assert_eq!(
+            oracle_conn
+                .dialect()
+                .quote_table_identifier("APP.ORDERS")
+                .unwrap(),
+            "\"APP\".\"ORDERS\""
         );
     }
 }

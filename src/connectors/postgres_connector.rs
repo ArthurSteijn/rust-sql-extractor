@@ -297,6 +297,8 @@ fn build_rustls_connector() -> Result<MakeRustlsConnect> {
     for cert in certs.certs {
         let _ = root_store.add(cert);
     }
+    // rustls 0.23.49 deprecated ring, kept for ring-only feature builds
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

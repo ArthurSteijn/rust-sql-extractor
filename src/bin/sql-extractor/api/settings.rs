@@ -16,7 +16,7 @@ pub struct AppSettings {
     pub has_service_principal: bool,
     /// The configured use_fabric_endpoint value (if any)
     pub use_fabric_endpoint: bool,
-    /// Active connector backend ("auto", "tiberius", "postgres", "mysql", "sqlite", "adbc")
+    /// Active connector backend ("auto", "tiberius", "postgres", "mysql", "sqlite", "oracle", "adbc")
     pub connector_kind: String,
     /// Optional explicit ADBC driver name or shared library path
     pub adbc_driver: Option<String>,
@@ -28,6 +28,8 @@ pub struct AppSettings {
     pub mysql_available: bool,
     /// Whether the binary was compiled with the `sqlite` feature
     pub sqlite_available: bool,
+    /// Whether the binary was compiled with the `oracle` feature
+    pub oracle_available: bool,
     /// Whether the binary was compiled with the `mssql` feature
     pub mssql_available: bool,
 }
@@ -47,7 +49,7 @@ pub struct UpdateSettingsRequest {
 
     pub use_fabric_endpoint: Option<bool>,
 
-    /// Optional connector backend override ("auto", "tiberius", "postgres", "mysql", "sqlite", "adbc")
+    /// Optional connector backend override ("auto", "tiberius", "postgres", "mysql", "sqlite", "oracle", "adbc")
     pub connector_kind: Option<String>,
     /// Optional explicit ADBC driver name or shared library path
     pub adbc_driver: Option<String>,
@@ -107,6 +109,7 @@ pub async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoRespon
             postgres_available: cfg!(feature = "postgres"),
             mysql_available: cfg!(feature = "mysql"),
             sqlite_available: cfg!(feature = "sqlite"),
+            oracle_available: cfg!(feature = "oracle"),
             mssql_available: cfg!(feature = "mssql"),
         }),
     )
@@ -126,7 +129,7 @@ pub async fn set_settings(
                     Json(UpdateSettingsResponse {
                         success: false,
                         message: format!(
-                            "Invalid connector_kind '{}'. Expected 'auto', 'tiberius', 'postgres', 'mysql', 'sqlite', or 'adbc'.",
+                            "Invalid connector_kind '{}'. Expected 'auto', 'tiberius', 'postgres', 'mysql', 'sqlite', 'oracle', or 'adbc'.",
                             raw
                         ),
                     }),

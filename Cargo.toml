@@ -1,13 +1,13 @@
 [package]
 name = "rust_sql_extractor"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100.1"
-description = "High-performance Rust library, CLI, and Web UI for extracting SQL Server, PostgreSQL, MySQL/MariaDB, and SQLite data to Delta Lake, Parquet, CSV, and JSON."
+description = "High-performance Rust library, CLI, and Web UI for extracting SQL Server, PostgreSQL, MySQL/MariaDB, SQLite, and Oracle data to Delta Lake, Parquet, CSV, and JSON."
 license = "MIT"
 repository = "https://github.com/ArthurSteijn/rust-sql-extractor"
 readme = "README.md"
-keywords = ["sql-server", "mssql", "delta-lake", "parquet", "etl"]
+keywords = ["sql-server", "postgres", "oracle", "delta-lake", "etl"]
 categories = ["database", "command-line-utilities"]
 
 [dependencies]
@@ -40,6 +40,7 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 rustls-native-certs = { version = "0.8", optional = true }
 mysql_async = { version = "0.37", optional = true, default-features = false, features = ["default-rustls-ring"] }
 rusqlite = { version = "0.43", optional = true, features = ["bundled"] }
+oracledb = { version = "26.0.0-beta.7", optional = true }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 flate2 = { version = "1.1", optional = true }
 
@@ -52,6 +53,8 @@ postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:rustls", "de
 mysql = ["dep:mysql_async", "dep:rustls"]
 # Enable SQLite support (optional). Self-contained bundled SQLite via `rusqlite`.
 sqlite = ["dep:rusqlite"]
+# Enable Oracle Database support (optional). Pure-Rust Thin driver via `oracledb` (no Instant Client required).
+oracle = ["dep:oracledb", "dep:rustls"]
 # Enable ADBC support (optional). Loads Arrow Database Connectivity drivers dynamically.
 adbc = ["dep:adbc_core", "dep:adbc_driver_manager", "dep:arrow-array", "dep:arrow-schema", "dep:arrow-json"]
 # Enable Delta Lake support (optional). Writes Parquet files compatible with Delta Lake.

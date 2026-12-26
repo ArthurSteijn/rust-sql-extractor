@@ -88,9 +88,9 @@ sql-extractor extract \
 sql-extractor schedule --api --port 8080 --catalog-dir ./catalog --output ./output
 ```
 
-### 1D. Multi-Database CLI Quickstarts (PostgreSQL, MySQL/MariaDB, SQLite)
+### 1D. Multi-Database CLI Quickstarts (PostgreSQL, MySQL/MariaDB, SQLite, Oracle)
 
-With `--connector auto` (the default), the connection string scheme automatically picks the native backend (`postgres://`, `postgresql://`, `dbname=...`, `mysql://`, `mariadb://`, `sqlite://`, `sqlite:`):
+With `--connector auto` (the default), the connection string scheme automatically picks the native backend (`postgres://`, `postgresql://`, `dbname=...`, `mysql://`, `mariadb://`, `sqlite://`, `sqlite:`, `oracle://`, `oracles://`):
 
 ```bash
 # PostgreSQL (native binary COPY -> Arrow streaming + ctid heap-page partitioning for --partitions > 1)
@@ -107,6 +107,14 @@ sql-extractor extract  --connection "$MYSQL_CONN" --tables "mydb.customers" --fo
 # SQLite (self-contained local file or :memory:)
 sql-extractor metadata --connection "sqlite:///path/to/app.sqlite"
 sql-extractor extract  --connection "sqlite:///path/to/app.sqlite" --tables "main.customers" --format delta
+
+# Oracle Database (pure-Rust oracledb Thin driver, zero Instant Client; ROWID / NUMBER(p,0) PK partitioning for --partitions > 1)
+sql-extractor metadata --connection "oracle://appuser:pass@localhost:1521/FREEPDB1"
+sql-extractor extract  --connection "$ORACLE_CONN" --tables "APPUSER.CUSTOMERS,APPUSER.ORDERS" --partitions 4 --format delta
+
+# Oracle with TCPS/TLS, wallet, SID, or explicit Easy Connect / KV format
+sql-extractor extract  --connection "oracles://appuser:pass@db.example.com:1522/FREEPDB1?wallet_location=/etc/oracle/wallet&connect_timeout=15" --tables "APPUSER.ORDERS" --format delta
+sql-extractor extract  --connector oracle --connection "appuser/pass@localhost:1521/FREEPDB1" --tables "APPUSER.CUSTOMERS" --format delta
 ```
 
 ### 1E. Structured Logging, Run Summaries & Azure Telemetry
@@ -132,7 +140,7 @@ See [Logging, Run Summaries & Azure Telemetry](LOGGING.md) for Application Insig
 
 ## Level 2 — Airflow & Container Usage
 
-The pre-built headless image (`ghcr.io/arthursteijn/sql-extractor:0.5.0`) compiles `--no-default-features --features mssql,postgres,mysql,sqlite,delta,azure-logs,azure-storage-logs` by default with no Node.js or UI overhead and runs as non-root `uid 10001`. To build a slimmer single-DB image or include ADBC, override `CARGO_FEATURES` at build time (e.g. `--build-arg CARGO_FEATURES="mssql,delta"`).
+The pre-built headless image (`ghcr.io/arthursteijn/sql-extractor:0.6.0`) compiles `--no-default-features --features mssql,postgres,mysql,sqlite,oracle,delta,azure-logs,azure-storage-logs` by default with no Node.js or UI overhead and runs as non-root `uid 10001`. To build a slimmer single-DB image or include ADBC, override `CARGO_FEATURES` at build time (e.g. `--build-arg CARGO_FEATURES="oracle,delta"`).
 
 ### 2A. Local One-Shot Docker Container
 
@@ -143,7 +151,7 @@ docker run --rm \
   -e MSSQL_CONN="$MSSQL_CONN" \
   -v "$(pwd)/catalog:/var/lib/sql-extractor/catalog" \
   -v "$(pwd)/output:/var/lib/sql-extractor/output" \
-  ghcr.io/arthursteijn/sql-extractor:0.5.0 \
+  ghcr.io/arthursteijn/sql-extractor:0.6.0 \
   extract --format delta --batch-size 50000 --concurrency 4
 ```
 
@@ -192,7 +200,7 @@ Build with `--features mssql,delta,ui,adbc` (or download a pre-built release arc
 sql-extractor start --port 8080 --catalog-dir ./catalog --output ./output
 ```
 
-1. **Topology & Connection**: Open `http://localhost:8080`, set your SQL Server connection string and target path (`./output`, `abfss://...`, or OneLake), choose the **Connector Backend** (`Auto`, `Tiberius`, or `ADBC`), and click **Test Connection**.
+1. **Topology & Connection**: Open `http://localhost:8080`, set your database connection string (or pick a Quick Connection Template such as SQL Server, PostgreSQL, MySQL, SQLite, or Oracle `oracle://appuser:YourPassword@localhost:1521/FREEPDB1`) and target path (`./output`, `abfss://...`, or OneLake), choose the **Connector Backend** (`Auto`, `Tiberius`, `PostgreSQL`, `MySQL`, `SQLite`, `Oracle`, or `ADBC`), and click **Test Connection**.
 2. **Refresh Catalog**: Click **Refresh** so `ExtractionAdvisor` scans every table and selects the recommended strategy (`Cdc`, `ChangeTracking`, `Watermark`, or `FullExtract`).
 3. **Curate Tables**: Toggle `enabled`, set `priority`, configure a SQL `custom_filter` (`WHERE ...`), enable row hashing, or assign a `schedule` tag (`hourly`, `daily`, etc.).
 4. **Preview & Inspect**: Open a table's **Data Preview** tab to inspect Source vs. Target Delta rows (including AST-validated `WHERE` filtering) and review per-table SQL queries and durations under **Extractions**.
@@ -235,9 +243,9 @@ See [Web UI — Catalog Editor](WEB_UI.md) and [Scheduled Extractions](SCHEDULES
 
 ## Level 4 — Rust Library Usage
 
-Add `rust_sql_extractor` to your `Cargo.toml` with the features you need (for example `features = ["mssql", "delta"]`, `"postgres"`, `"mysql"`, or `"sqlite"`).
+Add `rust_sql_extractor` to your `Cargo.toml` with the features you need (for example `features = ["mssql", "delta"]`, `"postgres"`, `"mysql"`, `"sqlite"`, or `"oracle"`).
 
-All connectors implement the same `Connector` trait (`TiberiusConnector`, `PostgresConnector`, `MysqlConnector`, `SqliteConnector`, `AdbcConnector`), so `MetadataExtractor`, `ExtractionAdvisor`, `Catalog`, and `DataExtractor` work identically across engines (e.g., swap `TiberiusConnector::from_env()` for `PostgresConnector::from_env()`, `MysqlConnector::from_env()`, or `SqliteConnector::new("sqlite:///app.db")`).
+All connectors implement the same `Connector` trait (`TiberiusConnector`, `PostgresConnector`, `MysqlConnector`, `SqliteConnector`, `OracleConnector`, `AdbcConnector`), so `MetadataExtractor`, `ExtractionAdvisor`, `Catalog`, and `DataExtractor` work identically across engines (e.g., swap `TiberiusConnector::from_env()` for `PostgresConnector::from_env()`, `MysqlConnector::from_env()`, `SqliteConnector::new("sqlite:///app.db")`, or `OracleConnector::from_env()`).
 
 ### 4A. Discover Schema & Stream Batches
 
@@ -348,6 +356,42 @@ async fn main() -> anyhow::Result<()> {
     }
 
     writer.finish().await?;
+    Ok(())
+}
+```
+
+### 4E. Pure-Rust `OracleConnector` Example (`--features oracle,delta`)
+
+```rust
+use rust_sql_extractor::connectors::oracle_connector::OracleConnector;
+use rust_sql_extractor::{Catalog, DataExtractor, ExtractionOptions};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let conn = OracleConnector::from_env()
+        .ok_or_else(|| anyhow::anyhow!("ORACLE_CONN not set"))?;
+
+    let mut catalog = Catalog::new("./catalog");
+    catalog.refresh(&conn).await?;
+    catalog.save().await?;
+
+    let extractor = DataExtractor::new(&conn, "./output");
+    let options = ExtractionOptions {
+        batch_size: 10_000,
+        partitions: 4, // Uses physical ROWID block ranges on eligible heap tables
+        ..Default::default()
+    };
+
+    for entry in catalog.enabled_entries() {
+        let result = extractor.extract_from_catalog(entry, &options).await?;
+        println!(
+            "Extracted {}: {} rows ({})",
+            entry.full_name(),
+            result.rows_extracted,
+            result.query
+        );
+    }
+
     Ok(())
 }
 ```

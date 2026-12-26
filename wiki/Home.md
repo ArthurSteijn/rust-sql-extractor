@@ -88,7 +88,12 @@ graph TD
 
 | Feature | Description | Gated Components |
 |---------|-------------|------------------|
-| `mssql` | Enables MSSQL connectivity via `tiberius` | TiberiusConnector, CLI binary |
+| `mssql` | Enables MSSQL connectivity via `tiberius` | TiberiusConnector |
+| `postgres` | Enables PostgreSQL connectivity via `tokio-postgres` + `rustls` | PostgresConnector |
+| `mysql` | Enables MySQL / MariaDB connectivity via `mysql_async` + `rustls` | MysqlConnector |
+| `sqlite` | Enables bundled SQLite connectivity via `rusqlite` | SqliteConnector |
+| `oracle` | Enables pure-Rust Oracle Thin connectivity via `oracledb` + `rustls` | OracleConnector, OracleArrow |
+| `adbc` | Enables dynamic Apache Arrow ADBC driver loading | AdbcConnector |
 | `delta` | Enables Delta Lake output via `deltalake` crate | DeltaWriter, MergeDeltaWriter, DataExtractor |
 | `ui` | Enables Web UI with axum, schedule API, cron scheduler | Web server, schedule endpoints, tokio-cron-scheduler |
 
@@ -213,9 +218,8 @@ for entry in catalog.enabled_entries() {
 
 ## Project Status
 
-- âœ… **Stable**: Metadata extraction, CDC/CT/Watermark extraction, Delta Lake output, CLI, Web UI, Scheduling
-- ðŸš§ **In Progress**: Additional database connectors (Oracle, PostgreSQL, MySQL)
-- ðŸ“‹ **Planned**: Native Delta MERGE API, Business Keys for upserts, Progress tracking in UI
+- **Stable**: Metadata extraction, CDC/CT/Watermark extraction, Delta Lake output, CLI, Web UI, Scheduling, native connectors (**MSSQL**, **PostgreSQL**, **MySQL/MariaDB**, **SQLite**, **Oracle** Thin), and **ADBC**
+- **Planned**: Native Delta MERGE API, Business Keys for upserts
 
 ## External Resources
 

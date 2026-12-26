@@ -1,4 +1,5 @@
 use super::{DataExtractor, ExtractionError, ExtractionOptions, ExtractionResult};
+use crate::connectors::dialect::RowidBound;
 use crate::extraction_advisor::TableExtractionAdvice;
 use crate::types::{CellValue, ExtractionState, StrategyState};
 use crate::writers::delta_writer::schema::{
@@ -70,8 +71,104 @@ pub fn compute_ctid_ranges(total_pages: u64, partitions: usize) -> Vec<CtidRange
     ranges
 }
 
+/// Physical extent entry returned by Oracle's `DBA_EXTENTS` catalog view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowidExtent {
+    pub data_object_id: u64,
+    pub relative_fno: u64,
+    pub block_id: u64,
+    pub blocks: u64,
+}
+
+/// Contiguous physical `ROWID` block range for a single parallel Oracle extraction stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowidRange {
+    pub index: usize,
+    pub start: RowidBound,
+    /// Exclusive upper bound; `None` on the final range so newly allocated tail blocks are included.
+    pub end_exclusive: Option<RowidBound>,
+}
+
+fn resolve_block_offset(extents: &[RowidExtent], mut block_offset: u64) -> RowidBound {
+    for ext in extents {
+        if block_offset < ext.blocks {
+            return RowidBound {
+                data_object_id: ext.data_object_id,
+                relative_fno: ext.relative_fno,
+                block_id: ext.block_id.saturating_add(block_offset),
+            };
+        }
+        block_offset -= ext.blocks;
+    }
+    let last = extents
+        .last()
+        .expect("resolve_block_offset requires non-empty extents");
+    RowidBound {
+        data_object_id: last.data_object_id,
+        relative_fno: last.relative_fno,
+        block_id: last.block_id.saturating_add(last.blocks),
+    }
+}
+
+/// Split ordered physical extents into up to `partitions` contiguous `ROWID` block ranges.
+/// Zero-block extents are filtered out, range count is clamped to `total_blocks`, and the final
+/// range leaves `end_exclusive` open (`None`) so blocks allocated during extraction are not missed.
+pub fn compute_rowid_ranges(extents: &[RowidExtent], partitions: usize) -> Vec<RowidRange> {
+    if partitions == 0 {
+        return Vec::new();
+    }
+    let non_empty: Vec<RowidExtent> = extents.iter().copied().filter(|e| e.blocks > 0).collect();
+    let total_blocks: u64 = non_empty
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.blocks));
+    if total_blocks == 0 {
+        return Vec::new();
+    }
+    if total_blocks == 1 || partitions == 1 {
+        return vec![RowidRange {
+            index: 0,
+            start: RowidBound {
+                data_object_id: non_empty[0].data_object_id,
+                relative_fno: non_empty[0].relative_fno,
+                block_id: non_empty[0].block_id,
+            },
+            end_exclusive: None,
+        }];
+    }
+
+    let count = (partitions as u64).min(total_blocks) as usize;
+    let step = total_blocks / (count as u64);
+    let remainder = total_blocks % (count as u64);
+
+    let mut ranges = Vec::with_capacity(count);
+    let mut cursor = 0u64;
+
+    for idx in 0..count {
+        let extra = if (idx as u64) < remainder { 1 } else { 0 };
+        let width = step + extra;
+        let is_last = idx + 1 == count;
+        let start = resolve_block_offset(&non_empty, cursor);
+        let end_exclusive = if is_last {
+            None
+        } else {
+            Some(resolve_block_offset(&non_empty, cursor + width))
+        };
+        ranges.push(RowidRange {
+            index: idx,
+            start,
+            end_exclusive,
+        });
+        cursor += width;
+    }
+
+    ranges
+}
+
 fn is_integer_sql_type(sql_type: &str) -> bool {
     let lower = sql_type.trim().to_ascii_lowercase();
+    if crate::writers::delta_writer::schema::is_oracle_int_number_type(&lower) {
+        return true;
+    }
     let base = lower.split('(').next().unwrap_or(&lower).trim();
     matches!(
         base,
@@ -221,6 +318,97 @@ impl<'a> DataExtractor<'a> {
             "partitioned across {} ctid heap-page ranges (0..{})",
             ranges.len(),
             page_count
+        );
+        Ok(Some((queries, summary_suffix)))
+    }
+
+    async fn try_build_rowid_partition_plan(
+        &self,
+        advice: &TableExtractionAdvice,
+        partitions: usize,
+        where_clause: Option<&str>,
+    ) -> Result<Option<(Vec<String>, String)>> {
+        let dialect = self.connector.dialect();
+        if !dialect.supports_rowid_partitioning() {
+            return Ok(None);
+        }
+        let Some(extents_sql) = dialect.build_rowid_extents_query(&advice.schema, &advice.table)?
+        else {
+            return Ok(None);
+        };
+
+        let mut extents_stream = self
+            .connector
+            .query_batches("rowid_extents", &extents_sql, 1000);
+        let mut extents = Vec::new();
+        while let Some(batch_res) = extents_stream.next().await {
+            let batch = match batch_res {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        "ROWID extent probe failed for {}.{} ({}); falling back to PK/unpartitioned extraction",
+                        advice.schema,
+                        advice.table,
+                        e
+                    );
+                    return Ok(None);
+                }
+            };
+            for row in &batch.rows {
+                let (Some(obj), Some(fno), Some(blk), Some(blocks)) = (
+                    row.get_ignore_ascii_case("data_object_id")
+                        .and_then(cell_to_i64)
+                        .filter(|&v| v >= 0),
+                    row.get_ignore_ascii_case("relative_fno")
+                        .and_then(cell_to_i64)
+                        .filter(|&v| v >= 0),
+                    row.get_ignore_ascii_case("block_id")
+                        .and_then(cell_to_i64)
+                        .filter(|&v| v >= 0),
+                    row.get_ignore_ascii_case("blocks")
+                        .and_then(cell_to_i64)
+                        .filter(|&v| v >= 0),
+                ) else {
+                    return Ok(None);
+                };
+                if blocks > 0 {
+                    extents.push(RowidExtent {
+                        data_object_id: obj as u64,
+                        relative_fno: fno as u64,
+                        block_id: blk as u64,
+                        blocks: blocks as u64,
+                    });
+                }
+            }
+        }
+
+        let total_blocks: u64 = extents
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.blocks));
+        if total_blocks < (partitions as u64) {
+            return Ok(None);
+        }
+
+        let ranges = compute_rowid_ranges(&extents, partitions);
+        if ranges.len() <= 1 {
+            return Ok(None);
+        }
+
+        let mut queries = Vec::with_capacity(ranges.len());
+        for range in &ranges {
+            queries.push(dialect.build_rowid_range_query(
+                &advice.schema,
+                &advice.table,
+                range.start,
+                range.end_exclusive,
+                where_clause,
+            )?);
+        }
+
+        let summary_suffix = format!(
+            "partitioned across {} ROWID block ranges ({} blocks)",
+            ranges.len(),
+            total_blocks
         );
         Ok(Some((queries, summary_suffix)))
     }
@@ -457,7 +645,7 @@ impl<'a> DataExtractor<'a> {
     }
 
     /// Attempt a parallel range-partitioned full extraction (`ctid` heap pages on PostgreSQL,
-    /// or single integer PK ranges otherwise).
+    /// physical `ROWID` extents/blocks on Oracle, or single integer/`NUMBER(p,0)` PK ranges otherwise).
     /// Returns `Ok(None)` when the table is not eligible so callers fall back seamlessly.
     pub(super) async fn try_extract_full_partitioned(
         &self,
@@ -477,10 +665,16 @@ impl<'a> DataExtractor<'a> {
             .await?
         {
             Some(plan) => Some(plan),
-            None => {
-                self.try_build_pk_partition_plan(advice, options.partitions, where_clause)
-                    .await?
-            }
+            None => match self
+                .try_build_rowid_partition_plan(advice, options.partitions, where_clause)
+                .await?
+            {
+                Some(plan) => Some(plan),
+                None => {
+                    self.try_build_pk_partition_plan(advice, options.partitions, where_clause)
+                        .await?
+                }
+            },
         }) else {
             return Ok(None);
         };
@@ -845,6 +1039,450 @@ mod tests {
             )
             .await?;
         assert!(parent_res.is_none());
+
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+        Ok(())
+    }
+
+    #[test]
+    fn test_is_partitionable_pk_supports_oracle_number_integer() {
+        for ty in ["NUMBER(10,0)", "NUMBER(18,0)", "NUMBER(10)", "INTEGER"] {
+            let advice = sample_advice(vec!["id"], vec![("id", ty)]);
+            assert_eq!(
+                is_partitionable_pk(&advice).as_deref(),
+                Some("id"),
+                "expected partitionable PK for {ty}"
+            );
+        }
+        for ty in ["NUMBER(18,4)", "NUMBER(20,0)", "NUMBER", "VARCHAR2(50)"] {
+            let advice = sample_advice(vec!["id"], vec![("id", ty)]);
+            assert_eq!(
+                is_partitionable_pk(&advice),
+                None,
+                "expected non-partitionable PK for {ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compute_rowid_ranges_splits_single_and_multiple_extents() {
+        assert!(compute_rowid_ranges(&[], 4).is_empty());
+        assert!(
+            compute_rowid_ranges(
+                &[RowidExtent {
+                    data_object_id: 10,
+                    relative_fno: 1,
+                    block_id: 100,
+                    blocks: 0,
+                }],
+                4
+            )
+            .is_empty()
+        );
+        assert!(
+            compute_rowid_ranges(
+                &[RowidExtent {
+                    data_object_id: 10,
+                    relative_fno: 1,
+                    block_id: 100,
+                    blocks: 100,
+                }],
+                0
+            )
+            .is_empty()
+        );
+
+        // Total blocks < partitions clamps to total_blocks
+        let tiny = compute_rowid_ranges(
+            &[RowidExtent {
+                data_object_id: 10,
+                relative_fno: 1,
+                block_id: 100,
+                blocks: 2,
+            }],
+            4,
+        );
+        assert_eq!(tiny.len(), 2);
+        assert_eq!(tiny[0].start.block_id, 100);
+        assert_eq!(tiny[0].end_exclusive.unwrap().block_id, 101);
+        assert_eq!(tiny[1].start.block_id, 101);
+        assert_eq!(tiny[1].end_exclusive, None);
+
+        // Single block returns single open-ended range
+        let one = compute_rowid_ranges(
+            &[RowidExtent {
+                data_object_id: 10,
+                relative_fno: 1,
+                block_id: 100,
+                blocks: 1,
+            }],
+            4,
+        );
+        assert_eq!(
+            one,
+            vec![RowidRange {
+                index: 0,
+                start: RowidBound {
+                    data_object_id: 10,
+                    relative_fno: 1,
+                    block_id: 100,
+                },
+                end_exclusive: None,
+            }]
+        );
+
+        // Single extent split evenly across 4 partitions
+        let single_ext = compute_rowid_ranges(
+            &[RowidExtent {
+                data_object_id: 10,
+                relative_fno: 1,
+                block_id: 100,
+                blocks: 100,
+            }],
+            4,
+        );
+        assert_eq!(single_ext.len(), 4);
+        assert_eq!(single_ext[0].start.block_id, 100);
+        assert_eq!(single_ext[0].end_exclusive.unwrap().block_id, 125);
+        assert_eq!(single_ext[1].start.block_id, 125);
+        assert_eq!(single_ext[1].end_exclusive.unwrap().block_id, 150);
+        assert_eq!(single_ext[2].start.block_id, 150);
+        assert_eq!(single_ext[2].end_exclusive.unwrap().block_id, 175);
+        assert_eq!(single_ext[3].start.block_id, 175);
+        assert_eq!(single_ext[3].end_exclusive, None);
+
+        // Multiple extents across 2 files/data objects (zero-block extent ignored)
+        let multi = compute_rowid_ranges(
+            &[
+                RowidExtent {
+                    data_object_id: 10,
+                    relative_fno: 1,
+                    block_id: 100,
+                    blocks: 30,
+                },
+                RowidExtent {
+                    data_object_id: 10,
+                    relative_fno: 1,
+                    block_id: 150,
+                    blocks: 0,
+                },
+                RowidExtent {
+                    data_object_id: 10,
+                    relative_fno: 1,
+                    block_id: 200,
+                    blocks: 30,
+                },
+                RowidExtent {
+                    data_object_id: 10,
+                    relative_fno: 2,
+                    block_id: 50,
+                    blocks: 40,
+                },
+            ],
+            4,
+        );
+        assert_eq!(
+            multi,
+            vec![
+                RowidRange {
+                    index: 0,
+                    start: RowidBound {
+                        data_object_id: 10,
+                        relative_fno: 1,
+                        block_id: 100,
+                    },
+                    end_exclusive: Some(RowidBound {
+                        data_object_id: 10,
+                        relative_fno: 1,
+                        block_id: 125,
+                    }),
+                },
+                RowidRange {
+                    index: 1,
+                    start: RowidBound {
+                        data_object_id: 10,
+                        relative_fno: 1,
+                        block_id: 125,
+                    },
+                    end_exclusive: Some(RowidBound {
+                        data_object_id: 10,
+                        relative_fno: 1,
+                        block_id: 220,
+                    }),
+                },
+                RowidRange {
+                    index: 2,
+                    start: RowidBound {
+                        data_object_id: 10,
+                        relative_fno: 1,
+                        block_id: 220,
+                    },
+                    end_exclusive: Some(RowidBound {
+                        data_object_id: 10,
+                        relative_fno: 2,
+                        block_id: 65,
+                    }),
+                },
+                RowidRange {
+                    index: 3,
+                    start: RowidBound {
+                        data_object_id: 10,
+                        relative_fno: 2,
+                        block_id: 65,
+                    },
+                    end_exclusive: None,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_try_extract_full_partitioned_uses_rowid_when_supported() -> Result<()> {
+        use crate::connectors::oracle_dialect::ORACLE_DIALECT;
+        use crate::connectors::{Connector, SqlDialect};
+        use crate::types::{ExtractedBatch, ExtractionMetadata, TableSchema};
+        use tokio::sync::Mutex;
+
+        struct StubRowidConnector {
+            extents: Vec<serde_json::Value>,
+            extents_error: Option<String>,
+            queries: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Connector for StubRowidConnector {
+            fn dialect(&self) -> &dyn SqlDialect {
+                &ORACLE_DIALECT
+            }
+
+            async fn discover_schema(&self, table: &str) -> Result<TableSchema> {
+                Ok(TableSchema {
+                    name: table.to_string(),
+                    columns: vec![],
+                })
+            }
+
+            fn extract_table_batches(
+                &self,
+                table: &str,
+                batch_size: usize,
+            ) -> futures::stream::BoxStream<'static, Result<ExtractedBatch>> {
+                self.query_batches(table, &format!("SELECT * FROM {}", table), batch_size)
+            }
+
+            fn query_batches(
+                &self,
+                table_name: &str,
+                query: &str,
+                _batch_size: usize,
+            ) -> futures::stream::BoxStream<'static, Result<ExtractedBatch>> {
+                let q = query.to_string();
+                let queries = self.queries.clone();
+                let extents = self.extents.clone();
+                let extents_error = self.extents_error.clone();
+                let tbl = table_name.to_string();
+                futures::stream::once(async move {
+                    queries.lock().await.push(q.clone());
+                    if q.contains("DBA_EXTENTS")
+                        && let Some(err) = extents_error
+                    {
+                        return Err(anyhow::anyhow!("{err}"));
+                    }
+                    let rows = if q.contains("DBA_EXTENTS") {
+                        extents
+                    } else if q.contains("MIN(") && q.contains("MAX(") {
+                        vec![serde_json::json!({"min_pk": 1, "max_pk": 100})]
+                    } else if q.contains("ROWID >=") {
+                        vec![serde_json::json!({"code": "r", "payload": "p"})]
+                    } else {
+                        vec![serde_json::json!({"id": 1, "payload": "pk"})]
+                    };
+                    ExtractedBatch::from_json_rows(
+                        tbl,
+                        rows,
+                        ExtractionMetadata {
+                            source: "stub-oracle".to_string(),
+                            started_at: Utc::now(),
+                            finished_at: None,
+                            batch_id: "b1".to_string(),
+                        },
+                    )
+                })
+                .boxed()
+            }
+        }
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "rowid_part_test_{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+        tokio::fs::create_dir_all(&out_dir).await?;
+
+        // Case 1: Table with no integer PK uses 4-way physical ROWID partitioning.
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let conn = StubRowidConnector {
+            extents: vec![
+                serde_json::json!({
+                    "data_object_id": 100,
+                    "relative_fno": 1,
+                    "block_id": 100,
+                    "blocks": 40
+                }),
+                serde_json::json!({
+                    "data_object_id": 100,
+                    "relative_fno": 2,
+                    "block_id": 200,
+                    "blocks": 40
+                }),
+            ],
+            extents_error: None,
+            queries: queries.clone(),
+        };
+        let rowid_advice = TableExtractionAdvice {
+            schema: "APP".to_string(),
+            table: "EVENTS".to_string(),
+            strategy: ExtractionStrategy::FullExtract,
+            primary_key_columns: vec!["code".to_string()],
+            recommendation_summary: String::new(),
+            columns: vec![
+                ColumnEntry {
+                    name: "code".to_string(),
+                    data_type: "VARCHAR2(32)".to_string(),
+                    is_nullable: false,
+                    is_identity: false,
+                },
+                ColumnEntry {
+                    name: "payload".to_string(),
+                    data_type: "CLOB".to_string(),
+                    is_nullable: true,
+                    is_identity: false,
+                },
+            ],
+            use_hashing: false,
+        };
+        let opts = ExtractionOptions {
+            partitions: 4,
+            ..Default::default()
+        };
+        let rowid_path = out_dir.join("APP").join("EVENTS");
+        tokio::fs::create_dir_all(&rowid_path).await?;
+        let extractor = DataExtractor::new(&conn, out_dir.to_string_lossy().as_ref());
+        let result = extractor
+            .try_extract_full_partitioned(
+                &rowid_advice,
+                &opts,
+                rowid_path.to_string_lossy().as_ref(),
+                None,
+                StrategyState::FullExtract { completed: true },
+                None,
+            )
+            .await?
+            .expect("ROWID partitioning must handle non-integer PK Oracle table");
+
+        assert_eq!(result.rows_extracted, 4);
+        assert!(result.query.contains("4 ROWID block ranges (80 blocks)"));
+        let ran = queries.lock().await;
+        let rowid_queries: Vec<&String> = ran
+            .iter()
+            .filter(|q| q.contains("ROWID >= DBMS_ROWID.ROWID_CREATE("))
+            .collect();
+        assert_eq!(rowid_queries.len(), 4);
+        assert_eq!(
+            rowid_queries
+                .iter()
+                .filter(|q| !q.contains("AND ROWID <"))
+                .count(),
+            1
+        );
+
+        // Case 2: When DBA_EXTENTS returns 0 rows, fall back cleanly to NUMBER(p,0) PK partitioning.
+        let pk_queries = Arc::new(Mutex::new(Vec::new()));
+        let pk_conn = StubRowidConnector {
+            extents: vec![],
+            extents_error: None,
+            queries: pk_queries.clone(),
+        };
+        let pk_advice = TableExtractionAdvice {
+            schema: "OTHER".to_string(),
+            table: "ORDERS".to_string(),
+            strategy: ExtractionStrategy::FullExtract,
+            primary_key_columns: vec!["id".to_string()],
+            recommendation_summary: String::new(),
+            columns: vec![
+                ColumnEntry {
+                    name: "id".to_string(),
+                    data_type: "NUMBER(10,0)".to_string(),
+                    is_nullable: false,
+                    is_identity: true,
+                },
+                ColumnEntry {
+                    name: "payload".to_string(),
+                    data_type: "VARCHAR2(50)".to_string(),
+                    is_nullable: true,
+                    is_identity: false,
+                },
+            ],
+            use_hashing: false,
+        };
+        let pk_path = out_dir.join("OTHER").join("ORDERS");
+        tokio::fs::create_dir_all(&pk_path).await?;
+        let pk_extractor = DataExtractor::new(&pk_conn, out_dir.to_string_lossy().as_ref());
+        let pk_result = pk_extractor
+            .try_extract_full_partitioned(
+                &pk_advice,
+                &opts,
+                pk_path.to_string_lossy().as_ref(),
+                None,
+                StrategyState::FullExtract { completed: true },
+                None,
+            )
+            .await?
+            .expect("0-extents fallback must use NUMBER(10,0) PK partitioning");
+
+        assert_eq!(pk_result.rows_extracted, 4);
+        assert!(pk_result.query.contains("PK ranges on id (1..=100)"));
+        let pk_ran = pk_queries.lock().await;
+        assert!(pk_ran.iter().any(|q| q.contains("DBA_EXTENTS")));
+        assert!(
+            pk_ran
+                .iter()
+                .any(|q| q.contains("MIN(") && q.contains("MAX("))
+        );
+        assert!(!pk_ran.iter().any(|q| q.contains("ROWID >=")));
+
+        // Case 3: When DBA_EXTENTS fails (e.g. ORA-00942 lack of SELECT privilege), fall back cleanly to PK partitioning.
+        let err_queries = Arc::new(Mutex::new(Vec::new()));
+        let err_conn = StubRowidConnector {
+            extents: vec![],
+            extents_error: Some("ORA-00942: table or view does not exist".to_string()),
+            queries: err_queries.clone(),
+        };
+        let err_path = out_dir.join("OTHER").join("ORDERS_FALLBACK");
+        tokio::fs::create_dir_all(&err_path).await?;
+        let err_extractor = DataExtractor::new(&err_conn, out_dir.to_string_lossy().as_ref());
+        let err_result = err_extractor
+            .try_extract_full_partitioned(
+                &pk_advice,
+                &opts,
+                err_path.to_string_lossy().as_ref(),
+                None,
+                StrategyState::FullExtract { completed: true },
+                None,
+            )
+            .await?
+            .expect("DBA_EXTENTS error fallback must use NUMBER(10,0) PK partitioning");
+
+        assert_eq!(err_result.rows_extracted, 4);
+        assert!(err_result.query.contains("PK ranges on id (1..=100)"));
+        let err_ran = err_queries.lock().await;
+        assert!(err_ran.iter().any(|q| q.contains("DBA_EXTENTS")));
+        assert!(
+            err_ran
+                .iter()
+                .any(|q| q.contains("MIN(") && q.contains("MAX("))
+        );
+        assert!(!err_ran.iter().any(|q| q.contains("ROWID >=")));
 
         let _ = tokio::fs::remove_dir_all(&out_dir).await;
         Ok(())

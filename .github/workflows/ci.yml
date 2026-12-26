@@ -55,6 +55,7 @@ jobs:
           cargo clippy --all-targets --no-default-features --features postgres,delta -- -D warnings
           cargo clippy --all-targets --no-default-features --features mysql,delta -- -D warnings
           cargo clippy --all-targets --no-default-features --features sqlite,delta -- -D warnings
+          cargo clippy --all-targets --no-default-features --features oracle,delta -- -D warnings
 
       - name: Check feature matrix
         run: |
@@ -66,6 +67,8 @@ jobs:
           cargo check --features mysql,delta --target-dir /tmp/matrix-target
           cargo check --features sqlite --target-dir /tmp/matrix-target
           cargo check --features sqlite,delta --target-dir /tmp/matrix-target
+          cargo check --features oracle --target-dir /tmp/matrix-target
+          cargo check --features oracle,delta --target-dir /tmp/matrix-target
           cargo check --features delta --target-dir /tmp/matrix-target
           cargo check --features adbc --target-dir /tmp/matrix-target
           cargo check --features adbc,delta --target-dir /tmp/matrix-target
@@ -240,3 +243,40 @@ jobs:
         env:
           MYSQL_CONN: "mysql://root:StrongMySqlPassword123@127.0.0.1:3306/testdb?sslmode=disable"
         run: cargo test --test integration_mysql --features mysql,delta -- --nocapture
+
+  integration-oracle:
+    runs-on: ${{ vars.LINUX_RUNNER || 'ubuntu-latest' }}
+    services:
+      oracle:
+        image: ghcr.io/gvenzl/oracle-free:23-slim-faststart
+        env:
+          ORACLE_PASSWORD: StrongOraclePassword123
+          APP_USER: testuser
+          APP_USER_PASSWORD: StrongUserPassword123
+        ports:
+          - 1521:1521
+        options: >-
+          --health-cmd "healthcheck.sh"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 24
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Grant DBA_EXTENTS read privilege for ROWID partitioning test
+        run: |
+          CID=$(docker ps -q --filter "ancestor=ghcr.io/gvenzl/oracle-free:23-slim-faststart")
+          printf 'WHENEVER SQLERROR EXIT SQL.SQLCODE\nGRANT SELECT ON SYS.DBA_EXTENTS TO testuser;\nEXIT;\n' | docker exec -i "$CID" sqlplus -s sys/StrongOraclePassword123@//localhost:1521/FREEPDB1 as sysdba
+
+      - name: Run Oracle + Delta integration tests
+        env:
+          ORACLE_CONN: "oracle://testuser:StrongUserPassword123@127.0.0.1:1521/FREEPDB1"
+        run: cargo test --test integration_oracle --features oracle,delta -- --nocapture

@@ -1,6 +1,6 @@
 # rust-sql-extractor
 
-A Rust library, CLI, and Web UI for extracting structured data from relational databases (**SQL Server**, **PostgreSQL**, **MySQL / MariaDB**, and **SQLite**) to Delta Lake, Parquet, CSV, and JSON formats.
+A Rust library, CLI, and Web UI for extracting structured data from relational databases (**SQL Server**, **PostgreSQL**, **MySQL / MariaDB**, **SQLite**, and **Oracle**) to Delta Lake, Parquet, CSV, and JSON formats.
 
 ## Features
 
@@ -14,18 +14,18 @@ A Rust library, CLI, and Web UI for extracting structured data from relational d
 
 ### Prerequisites
 - Rust 1.100.1+ (Edition 2024; install via [rustup](https://rustup.rs/))
-- Access to a supported database (**SQL Server / Azure SQL**, **PostgreSQL**, **MySQL / MariaDB**, or **SQLite** — or use Docker for headless container runs)
+- Access to a supported database (**SQL Server / Azure SQL**, **PostgreSQL**, **MySQL / MariaDB**, **SQLite**, or **Oracle** — or use Docker for headless container runs)
 
 ### Pre-Built Binaries & Headless Container
 
 Download pre-built binaries from [GitHub Releases](https://github.com/ArthurSteijn/rust-sql-extractor/releases), or pull the headless container image (compiled without the Web UI for Apache Airflow / Kubernetes pipelines):
 
 ```bash
-docker pull ghcr.io/arthursteijn/sql-extractor:0.5.0
-docker run --rm ghcr.io/arthursteijn/sql-extractor:0.5.0 --help
+docker pull ghcr.io/arthursteijn/sql-extractor:0.6.0
+docker run --rm ghcr.io/arthursteijn/sql-extractor:0.6.0 --help
 ```
 
-See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADLS Gen2 / OneLake container deployment guides, and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured **100M-row SQL Server** (`491,586 rows/s` Tiberius `p=4`) and **10M-row PostgreSQL 17** (**`1,469,421 rows/s`** `zstd(3)` / **`1,820,773 rows/s`** `snappy` via binary `COPY` + `ctid` `p=4`) benchmarks.
+See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADLS Gen2 / OneLake container deployment guides, and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured **100M-row SQL Server** (`491,586 rows/s` Tiberius `p=4`), **10M-row PostgreSQL 17** (**`1,469,421 rows/s`** `zstd(3)` / **`1,820,773 rows/s`** `snappy` via binary `COPY` + `ctid` `p=4`), and **10M-row Oracle 26ai Free** (**`1,553,632 rows/s`** default / **`1,593,069 rows/s`** tuned `zstd(3)` / **`1,606,095 rows/s`** `snappy` via pure-Rust `oracledb` Thin + `ROWID` `p=4`) benchmarks.
 
 ### Install CLI from Source
 
@@ -34,7 +34,7 @@ See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADL
 git clone https://github.com/ArthurSteijn/rust-sql-extractor.git
 cd rust-sql-extractor
 
-# Install with all features (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite, Delta, Web UI, and ADBC)
+# Install with all features (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite, Oracle, Delta, Web UI, and ADBC)
 cargo install --path . --locked --all-features
 
 # Or install with only specific database connectors (e.g. PostgreSQL + Delta + Web UI)
@@ -56,11 +56,12 @@ cargo build --release --all-features
 
 | Backend (`--connector`) | Feature Flag | Driver / Protocol | External driver needed? | Connection formats / When to use |
 |-------------------------|--------------|-------------------|-------------------------|----------------------------------|
-| **Auto** (`auto`, default) | — | Auto-detects from URI/string | Depends on target | Picks `adbc` (`adbc://...` or `driver=...`), `postgres` (`postgres://`, `postgresql://`, `dbname=...`), `mysql` (`mysql://`, `mariadb://`), `sqlite` (`sqlite://`, `sqlite:`), else `tiberius` |
+| **Auto** (`auto`, default) | — | Auto-detects from URI/string | Depends on target | Picks `adbc` (`adbc://...` or `driver=...`), `postgres` (`postgres://`, `postgresql://`, `dbname=...`), `mysql` (`mysql://`, `mariadb://`), `sqlite` (`sqlite://`, `sqlite:`), `oracle` (`oracle://`, `oracles://`), else `tiberius` |
 | **Tiberius** (`tiberius`) | `mssql` | Pure-Rust TDS (`tiberius`) | **No** | SQL Server / Azure SQL (`Server=...` or `Driver={ODBC Driver ...}`) |
 | **PostgreSQL** (`postgres`) | `postgres` | Pure-Rust `tokio-postgres` + `rustls` | **No** | PostgreSQL (`postgres://...`, `postgresql://...`, or libpq `host=... dbname=...`): binary `COPY` → Arrow streaming + `ctid` page partitioning |
 | **MySQL / MariaDB** (`mysql`) | `mysql` | Pure-Rust `mysql_async` + `rustls` | **No** | MySQL / MariaDB (`mysql://...`, `mariadb://...`) |
 | **SQLite** (`sqlite`) | `sqlite` | Bundled SQLite (`rusqlite`) | **No** — embedded C library compiled in | Local/embedded SQLite (`sqlite:///path/to/db.sqlite`, `sqlite:./local.db`, `sqlite::memory:`) |
+| **Oracle** (`oracle`) | `oracle` | Pure-Rust `oracledb` Thin driver + `rustls` | **No** — zero Instant Client required | Oracle 12c–26ai (`oracle://...`, `oracles://...`, KV, Easy Connect): Arrow 59 fast path + `ROWID` / `NUMBER(p,0)` PK partitioning |
 | **ADBC** (`adbc`) | `adbc` *(also in `ui`)* | Dynamic Apache Arrow ADBC driver | **Yes** — install once on host | Zero-JSON Arrow→Delta streaming, or extra databases (Snowflake, DuckDB, Flight SQL) |
 
 #### Installing an ADBC Driver (only needed if using the ADBC backend)
@@ -87,7 +88,7 @@ sql-extractor extract --connection "adbc://mssql?uri=sqlserver%3A%2F%2Fuser%3Apa
 
 ## Configuration
 
-Set your connection string via `--connection`, a database-specific environment variable (`MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `SQLITE_CONN`, or `DATABASE_URL`), or a `.env` file (copy from `.env.example`):
+Set your connection string via `--connection`, a database-specific environment variable (`MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `SQLITE_CONN`, `ORACLE_CONN`, or `DATABASE_URL`), or a `.env` file (copy from `.env.example`):
 
 ```powershell
 # SQL Server / Azure SQL
@@ -101,9 +102,14 @@ $env:MYSQL_CONN = "mysql://user:pass@localhost:3306/mydb"
 
 # SQLite (file or :memory:)
 $env:SQLITE_CONN = "sqlite:///path/to/app.sqlite"
+
+# Oracle Database (pure-Rust Thin driver; optional TCPS/wallet query params supported)
+$env:ORACLE_CONN = "oracle://appuser:pass@localhost:1521/FREEPDB1"
 ```
 
-> With `--connector auto` (the default), the URI scheme automatically selects `postgres`, `mysql`, `sqlite`, `adbc`, or falls back to `tiberius` (MSSQL).
+> With `--connector auto` (the default), the URI scheme automatically selects `postgres`, `mysql`, `sqlite`, `oracle`, `adbc`, or falls back to `tiberius` (MSSQL).
+>
+> **Oracle URI options (`oracle://` / `oracles://`):** `sid`, `service_name`, `tls` (`true`/`false`), `sslmode` (`require`, `verify-ca`, `verify-full`, `disable`), `wallet_location`, `wallet_password`, `config_dir` (for `tnsnames.ora` / `sqlnet.ora`), `connect_timeout` (seconds), `auth_mode` (`default`, `sysdba`, `sysoper`, `sysasm`, `sysbkp`, `sysdgd`, `syskmt`, `sysrac`), `fetch_array_size` (default `1000`, `1..=50000`), and `prefetch_rows` (default `1000`, `0..=50000`). `oracles://` defaults to TLS (`tcps`) on port `1522`. URIs are translated into explicit TNS connect descriptors for reliable parsing of hyphenated service names. Semicolon key-value (`User=...;Password=...;ConnectString=...`) and classic Easy Connect (`user/pass@host:1521/service`) strings are supported with explicit `--connector oracle`.
 
 ## CLI Usage
 
@@ -146,8 +152,8 @@ sql-extractor schedule --api --port 8080
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--connection` | `$MSSQL_CONN` / `$POSTGRES_CONN` / `$MYSQL_CONN` / `$SQLITE_CONN` / `$DATABASE_URL` | Database connection string |
-| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `adbc`) |
+| `--connection` | `$MSSQL_CONN` / `$POSTGRES_CONN` / `$MYSQL_CONN` / `$SQLITE_CONN` / `$ORACLE_CONN` / `$DATABASE_URL` | Database connection string |
+| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `oracle`, `adbc`) |
 | `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
 | `--output`, `-o` | `./output` | Output directory for extracted data |
 | `--catalog-dir` | `./catalog` | Directory for persistent catalog state |
@@ -166,7 +172,7 @@ sql-extractor schedule --api --port 8080
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--concurrency` | `4` | Max concurrent tables extracted (`1..=64`) |
-| `--partitions` | `1` (`$SQL_EXTRACTOR_PARTITIONS`) | Parallel streams per large table (`1..=32`): uses physical `ctid` heap pages on PostgreSQL (`relkind = 'r'`) or single integer PK ranges |
+| `--partitions` | `1` (`$SQL_EXTRACTOR_PARTITIONS`) | Parallel streams per large table (`1..=32`): uses physical `ctid` heap pages on PostgreSQL (`relkind = 'r'`), physical `ROWID` block ranges on Oracle heap tables owned by the current user, or single integer / `NUMBER(p,0)` PK ranges |
 | `--target-file-size-mb` | unset (`$SQL_EXTRACTOR_TARGET_FILE_SIZE_MB`) | Target Delta Parquet file size in MB for multi-file rotation (`0` disables) |
 | `--parquet-compression` | `zstd(3)` (`$SQL_EXTRACTOR_PARQUET_COMPRESSION`) | Delta Parquet compression codec (`zstd`, `zstd(1..=22)`, `snappy`, `gzip`, `lz4`, `uncompressed`) |
 | `--summary-file` | unset (`$SQL_EXTRACTOR_SUMMARY_FILE`) | Write machine-readable JSON `RunSummary` to a local path or Azure Storage URI (`azure-storage-logs` for remote URIs) |
@@ -195,6 +201,9 @@ cargo test --test integration_postgres --features postgres,delta -- --nocapture
 
 # Run MySQL E2E tests (requires MYSQL_CONN)
 cargo test --test integration_mysql --features mysql,delta -- --nocapture
+
+# Run Oracle E2E tests (requires ORACLE_CONN, e.g. gvenzl/oracle-free:23-slim-faststart)
+cargo test --test integration_oracle --features oracle,delta -- --nocapture
 
 # Run MSSQL integration tests (requires MSSQL_CONN)
 cargo test --test integration_mssql --test integration_metadata --test integration_extraction --features mssql,delta -- --nocapture

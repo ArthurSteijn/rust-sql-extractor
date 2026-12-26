@@ -14,9 +14,10 @@ This document describes the unit and integration test suites in **rust-sql-extra
 | [`integration_postgres.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_postgres.rs) | `postgres`, `delta` | 5 | PostgreSQL metadata, advisor/catalog, rich types, watermark/filter/hash, binary `COPY` Arrow & `ctid` Delta E2E |
 | [`integration_mysql.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_mysql.rs) | `mysql`, `delta` | 4 | MySQL / MariaDB metadata, advisor/catalog, rich types, watermark/filter/hash & Delta E2E |
 | [`integration_sqlite.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_sqlite.rs) | `sqlite`, `delta` | 6 | Self-contained SQLite metadata, advisor/catalog, rich types, partitioning, hash-diff merge & Delta E2E |
+| [`integration_oracle.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_oracle.rs) | `oracle`, `delta` | 4 | Pure-Rust Oracle Thin metadata, types/Arrow 59 stream, advisor/watermark/Delta/writers, `ROWID` & `NUMBER(p,0)` PK partitioning E2E |
 | [`integration_adbc.rs`](https://github.com/ArthurSteijn/rust-sql-extractor/blob/main/tests/integration_adbc.rs) | `adbc`, `delta` | 2 | Live Arrow ADBC extraction (`mssql` and `postgresql` `ctid`) to Delta Lake |
 
-In addition, **unit tests** run without external database dependencies across `src/lib.rs` (164 tests) and `src/bin/sql-extractor` (46 tests).
+In addition, **unit tests** run without external database dependencies across `src/lib.rs` (189 tests) and `src/bin/sql-extractor` (47 tests) — **236 tests total**.
 
 ---
 
@@ -82,6 +83,15 @@ In addition, **unit tests** run without external database dependencies across `s
 
 ---
 
+## Oracle Tests (`integration_oracle.rs`)
+
+- **`test_oracle_metadata_extraction_e2e`** — Validates database/schema filtering (`ALL_USERS.ORACLE_MAINTAINED = 'N'`), table/column/PK/FK/index metadata, `IS_IDENTITY`, `NUMBER(10,0)` / `INTEGER` / `NUMBER(18,4)` formatting, `NUM_ROWS`, and `detect_watermark_columns`.
+- **`test_oracle_data_types_and_arrow_stream_e2e`** — Verifies Oracle types (`NUMBER`, `BINARY_DOUBLE`, `RAW`, `BLOB`, `CLOB`, `DATE`, `TIMESTAMP(6)`, `TIMESTAMP(6) WITH TIME ZONE`, and `NULL`s) through both `query_batches` and native Arrow 59 `query_record_batches`.
+- **`test_oracle_advisor_delta_watermark_and_writers_e2e`** — Validates `ExtractionAdvisor` (`Watermark` on `UPDATED_AT`, `FullExtract` on `PRODUCT_NOTES`), incremental Delta watermark extraction after inserts, CSV/JSONL writers, and empty-table Delta initialization.
+- **`test_oracle_rowid_and_pk_partitioned_extraction_e2e`** — Verifies `p=4` physical `ROWID` block-range partitioning on a heap table with no PK (`PARTITION_HEAP_NO_PK`, 2,000 rows, zero duplicates/gaps) and `NUMBER(10,0)` PK partitioning + `WHERE` filter composition on `PARTITION_INT_PK` (200 rows).
+
+---
+
 ## ADBC Tests (`integration_adbc.rs`)
 
 - **`adbc_live_extract_to_delta`** — Connects via an installed Arrow ADBC driver and streams `RecordBatch` data directly into `DeltaWriter`.
@@ -104,6 +114,9 @@ cargo test --test integration_postgres --features postgres,delta -- --nocapture
 # Run MySQL E2E tests (requires MYSQL_CONN)
 cargo test --test integration_mysql --features mysql,delta -- --nocapture
 
+# Run Oracle E2E tests (requires ORACLE_CONN, e.g. ghcr.io/gvenzl/oracle-free:23-slim-faststart)
+cargo test --test integration_oracle --features oracle,delta -- --nocapture
+
 # Run MSSQL CI integration tests (requires MSSQL_CONN)
 cargo test --test integration_mssql --test integration_metadata --test integration_extraction --features mssql,delta -- --nocapture
 
@@ -112,4 +125,4 @@ cargo test --test integration_adbc --features adbc,delta -- --nocapture
 ```
 
 > [!NOTE]
-> Integration tests read `MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, or `ADBC_CONN` from your environment or `.env` file and skip gracefully when not configured (`integration_sqlite.rs` always runs without external services).
+> Integration tests read `MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `ORACLE_CONN`, or `ADBC_CONN` from your environment or `.env` file and skip gracefully when not configured (`integration_sqlite.rs` always runs without external services).

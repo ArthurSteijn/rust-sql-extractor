@@ -67,6 +67,12 @@ const CONNECTION_TEMPLATES: ConnectionTemplate[] = [
         description: 'Local SQLite database file URI (bundled SQLite engine)',
         connectionString: 'sqlite://./local.db',
     },
+    {
+        id: 'oracle',
+        label: 'Oracle Database',
+        description: 'Oracle Database connection URI (pure-Rust oracledb Thin driver, no Instant Client)',
+        connectionString: 'oracle://appuser:YourPassword@localhost:1521/FREEPDB1',
+    },
 ];
 
 const ONELAKE_EXAMPLE = 'https://onelake.dfs.fabric.microsoft.com/<workspace-id>/<item-id>/Files/';
@@ -81,12 +87,13 @@ export function TopologyView({
 }: TopologyViewProps) {
     // ─── Source MSSQL State ──────────────────────────────────────────
     const [connStr, setConnStr] = useState('');
-    const [connectorKind, setConnectorKind] = useState<'auto' | 'tiberius' | 'postgres' | 'mysql' | 'sqlite' | 'adbc'>('auto');
+    const [connectorKind, setConnectorKind] = useState<'auto' | 'tiberius' | 'postgres' | 'mysql' | 'sqlite' | 'oracle' | 'adbc'>('auto');
     const [adbcDriver, setAdbcDriver] = useState('');
     const [adbcAvailable, setAdbcAvailable] = useState(true);
     const [postgresAvailable, setPostgresAvailable] = useState(true);
     const [mysqlAvailable, setMysqlAvailable] = useState(true);
     const [sqliteAvailable, setSqliteAvailable] = useState(true);
+    const [oracleAvailable, setOracleAvailable] = useState(true);
     const [isTestingConn, setIsTestingConn] = useState(false);
     const [isConnecting, setIsConnecting] = useState(false);
     const [isDisconnecting, setIsDisconnecting] = useState(false);
@@ -141,6 +148,7 @@ export function TopologyView({
             setPostgresAvailable(settings.postgres_available ?? true);
             setMysqlAvailable(settings.mysql_available ?? true);
             setSqliteAvailable(settings.sqlite_available ?? true);
+            setOracleAvailable(settings.oracle_available ?? true);
 
             if (settings.has_service_principal) {
                 setAuthMethod('service_principal');
@@ -169,6 +177,7 @@ export function TopologyView({
                 setPostgresAvailable(settings.postgres_available ?? true);
                 setMysqlAvailable(settings.mysql_available ?? true);
                 setSqliteAvailable(settings.sqlite_available ?? true);
+                setOracleAvailable(settings.oracle_available ?? true);
 
                 if (settings.has_service_principal) {
                     setAuthMethod('service_principal');
@@ -541,9 +550,9 @@ export function TopologyView({
                                     id="connector-kind-select"
                                     className="form-input"
                                     value={connectorKind}
-                                    onChange={(e) => setConnectorKind(e.target.value as 'auto' | 'tiberius' | 'postgres' | 'mysql' | 'sqlite' | 'adbc')}
+                                    onChange={(e) => setConnectorKind(e.target.value as 'auto' | 'tiberius' | 'postgres' | 'mysql' | 'sqlite' | 'oracle' | 'adbc')}
                                 >
-                                    <option value="auto">Auto (MSSQL, Postgres, MySQL, SQLite, ADBC)</option>
+                                    <option value="auto">Auto (MSSQL, Postgres, MySQL, SQLite, Oracle, ADBC)</option>
                                     <option value="tiberius">Tiberius (Pure-Rust MSSQL TDS)</option>
                                     <option value="postgres" disabled={!postgresAvailable}>
                                         {postgresAvailable ? 'PostgreSQL (Pure-Rust tokio-postgres)' : 'PostgreSQL (Unavailable — built without postgres feature)'}
@@ -553,6 +562,9 @@ export function TopologyView({
                                     </option>
                                     <option value="sqlite" disabled={!sqliteAvailable}>
                                         {sqliteAvailable ? 'SQLite (Bundled rusqlite)' : 'SQLite (Unavailable — built without sqlite feature)'}
+                                    </option>
+                                    <option value="oracle" disabled={!oracleAvailable}>
+                                        {oracleAvailable ? 'Oracle Database (Pure-Rust oracledb Thin)' : 'Oracle Database (Unavailable — built without oracle feature)'}
                                     </option>
                                     <option value="adbc" disabled={!adbcAvailable}>
                                         {adbcAvailable ? 'ADBC (Apache Arrow Driver)' : 'ADBC (Unavailable — built without adbc feature)'}

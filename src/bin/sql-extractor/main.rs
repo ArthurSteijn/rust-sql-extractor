@@ -204,13 +204,14 @@ async fn dispatch_command(cli: Cli, run_id: &str) -> Result<()> {
         .or_else(|| env_non_empty("POSTGRES_CONN"))
         .or_else(|| env_non_empty("MYSQL_CONN"))
         .or_else(|| env_non_empty("SQLITE_CONN"))
+        .or_else(|| env_non_empty("ORACLE_CONN"))
         .or_else(|| env_non_empty("DATABASE_URL"));
 
     match cli.command {
         Commands::Metadata { format } => {
             let conn = connection.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Connection string required. Set MSSQL_CONN, POSTGRES_CONN, MYSQL_CONN, SQLITE_CONN, or DATABASE_URL environment variable or use --connection"
+                    "Connection string required. Set MSSQL_CONN, POSTGRES_CONN, MYSQL_CONN, SQLITE_CONN, ORACLE_CONN, or DATABASE_URL environment variable or use --connection"
                 )
             })?;
             commands::metadata::run(
@@ -225,7 +226,7 @@ async fn dispatch_command(cli: Cli, run_id: &str) -> Result<()> {
         Commands::Advise { filter } => {
             let conn = connection.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Connection string required. Set MSSQL_CONN, POSTGRES_CONN, MYSQL_CONN, SQLITE_CONN, or DATABASE_URL environment variable or use --connection"
+                    "Connection string required. Set MSSQL_CONN, POSTGRES_CONN, MYSQL_CONN, SQLITE_CONN, ORACLE_CONN, or DATABASE_URL environment variable or use --connection"
                 )
             })?;
             commands::advise::run(
@@ -254,7 +255,7 @@ async fn dispatch_command(cli: Cli, run_id: &str) -> Result<()> {
         } => {
             let conn = connection.ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Connection string required. Set MSSQL_CONN, POSTGRES_CONN, MYSQL_CONN, SQLITE_CONN, or DATABASE_URL environment variable or use --connection"
+                    "Connection string required. Set MSSQL_CONN, POSTGRES_CONN, MYSQL_CONN, SQLITE_CONN, ORACLE_CONN, or DATABASE_URL environment variable or use --connection"
                 )
             })?;
             commands::extract::run(

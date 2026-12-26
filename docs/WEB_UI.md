@@ -31,7 +31,7 @@ Navigate to `http://localhost:8080` (or your custom port).
 
 ### Connection & Topology Management
 - **Source Connection** — Set, test, or clear the database connection string in the **Topology** view
-- **Connector Backend** — Switch at runtime between **Auto** (detects `postgres://`/`dbname=`, `mysql://`/`mariadb://`, `sqlite:`, `adbc://`, otherwise Tiberius), **Tiberius** (MSSQL), **PostgreSQL**, **MySQL / MariaDB**, **SQLite**, and **ADBC** (Apache Arrow streaming; requires a locally installed ADBC driver such as `dbc install mssql` or a `.dll`/`.so` path in **ADBC Driver**)
+- **Connector Backend** — Switch at runtime between **Auto** (detects `postgres://`/`dbname=`, `mysql://`/`mariadb://`, `sqlite:`, `oracle://`/`oracles://`, `adbc://`, otherwise Tiberius), **Tiberius** (MSSQL), **PostgreSQL**, **MySQL / MariaDB**, **SQLite**, **Oracle Database** (pure-Rust `oracledb` Thin driver; Quick Connection Template `oracle://appuser:YourPassword@localhost:1521/FREEPDB1`), and **ADBC** (Apache Arrow streaming; requires a locally installed ADBC driver such as `dbc install mssql` or a `.dll`/`.so` path in **ADBC Driver**)
 - **Test Connection** — Validate credentials and latency before saving
 - **Connection Status** — Visual indicator in header (green = connected, red = disconnected)
 - **Start Extraction** — One-click metadata extraction from connected database
@@ -72,6 +72,7 @@ The UI exposes a REST API for programmatic access:
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/api/health` | Health check |
+| `GET` / `POST` | `/api/settings` | Get/update output directory, storage auth, `connector_kind` (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `oracle`, `adbc`), and `adbc_driver`; `GET` reports `mssql_available`, `postgres_available`, `mysql_available`, `sqlite_available`, `oracle_available`, and `adbc_available` |
 | `GET` | `/api/catalog` | List all entries |
 | `GET` | `/api/catalog/{schema}/{table}` | Get single entry |
 | `PATCH` | `/api/catalog/{schema}/{table}` | Update entry |
@@ -109,8 +110,8 @@ Invoke-RestMethod http://localhost:8080/api/catalog/refresh -Method Post
 |--------|---------|-------------|
 | `--port`, `-p` | `8080` | Server port |
 | `--no-open` | `false` | Don't open browser automatically |
-| `--connection` | `$MSSQL_CONN` / `$POSTGRES_CONN` / `$MYSQL_CONN` / `$SQLITE_CONN` / `$DATABASE_URL` | Database connection string |
-| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `adbc`) |
+| `--connection` | `$MSSQL_CONN` / `$POSTGRES_CONN` / `$MYSQL_CONN` / `$SQLITE_CONN` / `$ORACLE_CONN` / `$DATABASE_URL` | Database connection string |
+| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `oracle`, `adbc`) |
 | `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
 | `--catalog-dir` | `./catalog` | Catalog storage directory |
 | `--log-format` | `text` (`$SQL_EXTRACTOR_LOG_FORMAT`) | Console log format (`text`, `json`) |
@@ -130,7 +131,7 @@ See [Logging, Run Summaries & Azure Telemetry](LOGGING.md) for optional `--appin
 │                     Axum Server                      │
 ├─────────────────────────────────────────────────────┤
 │    Catalog & ScheduleStore   Multi-DB Connector        │
-│    (Tiberius / Postgres / MySQL / SQLite / ADBC)     │
+│    (Tiberius/Postgres/MySQL/SQLite/Oracle/ADBC)       │
 └─────────────────────────────────────────────────────┘
 ```
 

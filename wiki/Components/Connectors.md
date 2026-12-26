@@ -2,13 +2,13 @@
 
 ---
 
-**Last Updated**: 2026-12-10  
+**Last Updated**: 2026-12-25  
 **Component Type**: Infrastructure Layer / Database Abstraction  
 **Scope**: Multi-database connectivity, SQL dialect abstraction, and query streaming  
-**Dependencies**: `tiberius` (MSSQL), `tokio-postgres` + `rustls` (PostgreSQL), `mysql_async` + `rustls` (MySQL/MariaDB), `rusqlite` (SQLite), `adbc_core` / `adbc_driver_manager` (ADBC), `tokio` (async runtime)  
+**Dependencies**: `tiberius` (MSSQL), `tokio-postgres` + `rustls` (PostgreSQL), `mysql_async` + `rustls` (MySQL/MariaDB), `rusqlite` (SQLite), `oracledb` + `rustls` (Oracle), `adbc_core` / `adbc_driver_manager` (ADBC), `tokio` (async runtime)  
 **Dependents**: MetadataExtractor, ExtractionAdvisor, DataExtractor  
-**Tags**: #connector #database #abstraction #dialect #tiberius #mssql #postgres #mysql #sqlite #adbc #streaming  
-**Agent Keywords**: connector trait, sql dialect, tiberius connector, postgres connector, mysql connector, sqlite connector, adbc connector, database abstraction, query batches, streaming results, mock connector
+**Tags**: #connector #database #abstraction #dialect #tiberius #mssql #postgres #mysql #sqlite #oracle #adbc #streaming  
+**Agent Keywords**: connector trait, sql dialect, tiberius connector, postgres connector, mysql connector, sqlite connector, oracle connector, adbc connector, database abstraction, query batches, streaming results, mock connector
 
 ---
 
@@ -21,15 +21,15 @@
 | **Primary Function** | Abstract database connectivity to enable multi-database support |
 | **Entry Points** | [src/connectors/mod.rs](src/connectors/mod.rs), [src/connectors/dialect.rs](src/connectors/dialect.rs) |
 | **Traits** | `Connector` (async streaming extraction), `SqlDialect` (dialect-specific SQL generation & quoting) |
-| **Implementations** | `TiberiusConnector` (`mssql`), `PostgresConnector` (`postgres`), `MysqlConnector` (`mysql`), `SqliteConnector` (`sqlite`), `AdbcConnector` (`adbc`), `MockMssqlConnector` (testing) |
-| **Feature Flags** | `mssql`, `postgres`, `mysql`, `sqlite`, `adbc` |
+| **Implementations** | `TiberiusConnector` (`mssql`), `PostgresConnector` (`postgres`), `MysqlConnector` (`mysql`), `SqliteConnector` (`sqlite`), `OracleConnector` (`oracle`), `AdbcConnector` (`adbc`), `MockMssqlConnector` (testing) |
+| **Feature Flags** | `mssql`, `postgres`, `mysql`, `sqlite`, `oracle`, `adbc` |
 
 ## Overview
 
 The **Connector** trait provides a database-agnostic abstraction for rust-sql-extractor. All database interactions flow through this trait, allowing the core library to remain independent of specific database drivers.
 
 **Design Goals**:
-- **Portability**: Support multiple databases (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite, ADBC) without changing core logic
+- **Portability**: Support multiple databases (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite, Oracle, ADBC) without changing core logic
 - **Dialect Separation**: Isolate quoting, literal escaping, pagination, and catalog queries in `SqlDialect` (`src/connectors/dialect.rs`)
 - **Test Isolation**: Enable comprehensive testing without database dependencies
 - **Async Streaming**: Efficiently handle large result sets with memory-bounded streaming
@@ -40,6 +40,7 @@ The **Connector** trait provides a database-agnostic abstraction for rust-sql-ex
 - `PostgresConnector` (`postgres`) — Pure-Rust async PostgreSQL connector via `tokio-postgres` + `rustls`
 - `MysqlConnector` (`mysql`) — Pure-Rust async MySQL / MariaDB connector via `mysql_async` + `rustls`
 - `SqliteConnector` (`sqlite`) — Self-contained bundled SQLite connector via `rusqlite`
+- `OracleConnector` (`oracle`) — Pure-Rust Thin Oracle connector via `oracledb` + `rustls` (zero Instant Client, Arrow 59 fast path)
 - `AdbcConnector` (`adbc`) — Dynamic Apache Arrow ADBC connector with native `RecordBatch` streaming
 - `MockMssqlConnector` — In-memory test double for unit tests
 
@@ -448,7 +449,7 @@ Each connector exposes `fn dialect(&self) -> &dyn SqlDialect` ([src/connectors/d
 - Metadata catalog queries (databases, tables, columns, primary/foreign keys, indexes, watermark candidates, CDC/Change Tracking)
 - Strategy queries (`SELECT`, bounded previews, incremental watermark clauses)
 
-Implemented dialects: `MssqlDialect` (`mssql_dialect.rs`), `PostgresDialect` (`postgres_dialect.rs`), `MysqlDialect` (`mysql_dialect.rs`), and `SqliteDialect` (`sqlite_dialect.rs`).
+Implemented dialects: `MssqlDialect` (`mssql_dialect.rs`), `PostgresDialect` (`postgres_dialect.rs`), `MysqlDialect` (`mysql_dialect.rs`), `SqliteDialect` (`sqlite_dialect.rs`), and `OracleDialect` (`oracle_dialect.rs`).
 
 ### `PostgresConnector` (`postgres` feature)
 - Entry point: `src/connectors/postgres_connector.rs` + `src/connectors/postgres_arrow.rs` (`POSTGRES_CONN` or `DATABASE_URL`).
@@ -462,22 +463,16 @@ Implemented dialects: `MssqlDialect` (`mssql_dialect.rs`), `PostgresDialect` (`p
 - Entry point: `src/connectors/sqlite_connector.rs` (`SQLITE_CONN`).
 - Uses bundled `rusqlite` (`sqlite:///path/to/db.sqlite`, `sqlite:./local.db`, `sqlite::memory:`) via `spawn_blocking` + mpsc channel streaming and `sqlite_master` / `pragma_*` discovery.
 
+### `OracleConnector` (`oracle` feature)
+- Entry point: `src/connectors/oracle_connector.rs` + `src/connectors/oracle_arrow.rs` (`ORACLE_CONN`).
+- Uses Oracle's official pure-Rust Thin driver (`oracledb 26.0.0-beta.7`, default features without `oracledb/arrow` so `arrow-array` remains at `59`) with zero Instant Client dependency.
+- Supports `oracle://` / `oracles://` URIs (converted into explicit TNS descriptors), semicolon key-value strings, and classic Easy Connect (`user/pass@host:1521/service`). URI query params: `sid`, `service_name`, `tls`, `sslmode`, `wallet_location`, `wallet_password`, `config_dir`, `connect_timeout`, `auth_mode`, `fetch_array_size`, `prefetch_rows`.
+- Runs synchronous Oracle Net I/O inside `tokio::task::spawn_blocking` streaming both `ExtractedBatch` and native Arrow 59 `RecordBatch` (`supports_arrow_stream() == true`).
+- `OracleDialect` queries read-only `ALL_*` views filtered by `ALL_USERS.ORACLE_MAINTAINED = 'N'`, formats ANSI `TIMESTAMP` watermarks, and supports physical `ROWID` block-range partitioning (`DBA_EXTENTS` + `ALL_OBJECTS` + `ALL_TABLES` + `DBMS_ROWID.ROWID_CREATE`) on heap-organized tables (requires `SELECT ON SYS.DBA_EXTENTS` / `SELECT_CATALOG_ROLE`), falling back automatically to `NUMBER(p,0)` (`1 <= p <= 18`) / `INTEGER` PK range partitioning or single-stream full extract if unavailable.
+
 ### `AdbcConnector` (`adbc` feature)
 - Entry point: `src/connectors/adbc_connector.rs` (`ADBC_CONN`, `ADBC_DRIVER`).
-- Loads dynamic ADBC drivers at runtime (`supports_arrow_stream() == true`) for zero-JSON `RecordBatch` streaming and routes dialect queries by backend.
-
-## Future Connector Implementations
-
-### Oracle Connector
-
-```rust
-#[cfg(feature = "oracle")]
-pub struct OracleConnector {
-    conn_str: String,
-}
-
-// Oracle-specific implementations using oracle crate
-```
+- Loads dynamic ADBC drivers at runtime (`supports_arrow_stream() == true`) for zero-JSON `RecordBatch` streaming and routes dialect queries by backend (including `OracleDialect` for `driver=oracle` / `oracle://` / `oracles://`).
 
 ## Dependencies
 
@@ -486,6 +481,7 @@ pub struct OracleConnector {
 - **tokio-postgres** (`0.7`) + **tokio-postgres-rustls** (`0.13`, `postgres`) — Pure-Rust PostgreSQL driver
 - **mysql_async** (`0.37`, `mysql`) — Pure-Rust MySQL / MariaDB async driver
 - **rusqlite** (`0.43`, `sqlite`, `bundled`) — Self-contained embedded SQLite driver
+- **oracledb** (`26.0.0-beta.7`, `oracle`) — Pure-Rust Oracle Thin driver (default features; `arrow` feature disabled to stay on Arrow 59)
 - **adbc_core** / **adbc_driver_manager** (`=0.25.0`, `adbc`) — Dynamic Apache Arrow ADBC drivers
 - **tokio** — Async runtime
 - **tokio-util** (`mssql`) — Compatibility adapters for `tiberius`

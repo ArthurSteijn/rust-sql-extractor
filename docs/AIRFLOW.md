@@ -1,6 +1,6 @@
 # Headless Containers & Airflow Integration
 
-`rust-sql-extractor` can be built as a small, headless container without the Web UI, React bundle, or built-in scheduler (`--no-default-features --features mssql,postgres,mysql,sqlite,delta,azure-logs,azure-storage-logs` by default) so external orchestrators such as Apache Airflow control scheduling, retries, concurrency, and secrets.
+`rust-sql-extractor` can be built as a small, headless container without the Web UI, React bundle, or built-in scheduler (`--no-default-features --features mssql,postgres,mysql,sqlite,oracle,delta,azure-logs,azure-storage-logs` by default) so external orchestrators such as Apache Airflow control scheduling, retries, concurrency, and secrets.
 
 ---
 
@@ -9,14 +9,14 @@
 The repository includes a multi-stage [`Dockerfile`](../Dockerfile) (`rust:1.100.1-bookworm` builder → `debian:bookworm-slim` runtime) and [`.dockerignore`](../.dockerignore):
 
 ```bash
-# Default headless build (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite + Delta Lake / ADLS / OneLake)
+# Default headless build (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite, Oracle + Delta Lake / ADLS / OneLake)
 docker build -t sql-extractor:headless .
 
-# Build a slimmer single-database image (e.g. MSSQL Tiberius only)
+# Build a slimmer single-database image (e.g. MSSQL Tiberius only or Oracle Thin only)
 docker build --build-arg CARGO_FEATURES="mssql,delta" -t sql-extractor:headless .
 
 # Optional: include ADBC driver manager support
-docker build --build-arg CARGO_FEATURES="mssql,postgres,mysql,sqlite,delta,adbc" -t sql-extractor:headless .
+docker build --build-arg CARGO_FEATURES="mssql,postgres,mysql,sqlite,oracle,delta,adbc" -t sql-extractor:headless .
 ```
 
 The runtime image runs as non-root user `extractor` (`uid 10001`) with `ENTRYPOINT ["sql-extractor"]`.
@@ -34,6 +34,17 @@ docker run --rm \
   -v "$(pwd)/output:/var/lib/sql-extractor/output" \
   sql-extractor:headless \
   extract --format delta --batch-size 50000 --concurrency 4
+```
+
+For Oracle Database (pure-Rust Thin mode, no Instant Client required in the container), pass `ORACLE_CONN` instead:
+
+```bash
+docker run --rm \
+  -e ORACLE_CONN="oracle://appuser:pass@myoracle:1521/FREEPDB1" \
+  -v "$(pwd)/catalog:/var/lib/sql-extractor/catalog" \
+  -v "$(pwd)/output:/var/lib/sql-extractor/output" \
+  sql-extractor:headless \
+  extract --format delta --batch-size 10000 --partitions 4
 ```
 
 ### ADLS Gen2 / Fabric OneLake Output

@@ -1,11 +1,11 @@
 # rust-sql-extractor
 
-A high-performance Rust library, CLI, Web UI, and headless container for extracting structured data from **SQL Server**, **PostgreSQL**, **MySQL / MariaDB**, and **SQLite** to Delta Lake, Parquet, CSV, and JSON Lines formats.
+A high-performance Rust library, CLI, Web UI, and headless container for extracting structured data from **SQL Server**, **PostgreSQL**, **MySQL / MariaDB**, **SQLite**, and **Oracle** to Delta Lake, Parquet, CSV, and JSON Lines formats.
 
 ## Features
 
 - **Metadata & Strategy Advisor** — Discovers schemas, tables, columns, primary/foreign keys, indexes, CDC, and Change Tracking status and selects optimal strategies (`Cdc`, `ChangeTracking`, `Watermark`, or `FullExtract`).
-- **Native Multi-DB & ADBC Backends** — Pure-Rust / self-contained drivers for **MSSQL** (`tiberius`), **PostgreSQL** (`tokio-postgres` + `rustls`), **MySQL / MariaDB** (`mysql_async` + `rustls`), and **SQLite** (`rusqlite` bundled), plus dynamic **Apache Arrow ADBC** streaming, switchable via CLI, env vars, or the Web UI.
+- **Native Multi-DB & ADBC Backends** — Pure-Rust / self-contained drivers for **MSSQL** (`tiberius`), **PostgreSQL** (`tokio-postgres` + `rustls`), **MySQL / MariaDB** (`mysql_async` + `rustls`), **SQLite** (`rusqlite` bundled), and **Oracle** (`oracledb` Thin driver + `rustls`, zero Instant Client, Arrow 59 fast path, `ROWID` / `NUMBER(p,0)` PK partitioning), plus dynamic **Apache Arrow ADBC** streaming, switchable via CLI, env vars, or the Web UI.
 - **Resumable Delta Lake Writes** — Incremental state persisted in both the catalog (`entries.json`) and atomic Delta `_delta_log` commit metadata, with optional ADLS Gen2 / Microsoft Fabric OneLake cloud storage targets.
 - **Structured Logging & Azure Telemetry** — Console `text`/`json` formats, local JSONL files, machine-readable `--summary-file` reports (local or Azure Storage), and non-blocking Azure Application Insights, Log Analytics DCE+DCR, and partitioned Azure Storage JSONL sinks.
 - **Multiple Execution Modes** — Embedded Web UI (`start`), built-in headless daemon (`schedule`), orchestrator-friendly CLI (`extract`, `tables`), and headless Docker image for Apache Airflow / Kubernetes.
@@ -15,15 +15,15 @@ A high-performance Rust library, CLI, Web UI, and headless container for extract
 ### Prerequisites
 
 - **Rust 1.100.1+** (Edition 2024; install via [rustup](https://rustup.rs/))
-- Access to a supported database (**SQL Server / Azure SQL**, **PostgreSQL**, **MySQL / MariaDB**, or **SQLite** — or use Docker for headless container runs)
+- Access to a supported database (**SQL Server / Azure SQL**, **PostgreSQL**, **MySQL / MariaDB**, **SQLite**, or **Oracle** — or use Docker for headless container runs)
 
 ### Pre-Built Binaries & Container Image
 
 Download release archives (`tar.gz` / `zip`) from [GitHub Releases](https://github.com/ArthurSteijn/rust-sql-extractor/releases), or pull the headless container image:
 
 ```bash
-docker pull ghcr.io/arthursteijn/sql-extractor:0.5.0
-docker run --rm ghcr.io/arthursteijn/sql-extractor:0.5.0 --help
+docker pull ghcr.io/arthursteijn/sql-extractor:0.6.0
+docker run --rm ghcr.io/arthursteijn/sql-extractor:0.6.0 --help
 ```
 
 ### Install CLI from Source
@@ -33,7 +33,7 @@ docker run --rm ghcr.io/arthursteijn/sql-extractor:0.5.0 --help
 git clone https://github.com/ArthurSteijn/rust-sql-extractor.git
 cd rust-sql-extractor
 
-# Install with all features (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite, Delta, Web UI, and ADBC)
+# Install with all features (MSSQL, PostgreSQL, MySQL/MariaDB, SQLite, Oracle, Delta, Web UI, and ADBC)
 cargo install --path . --locked --all-features
 
 # Or build headless CLI for selected connectors (e.g. MSSQL + Postgres + Delta)
@@ -42,16 +42,17 @@ cargo build --release --locked --no-default-features --features mssql,postgres,d
 
 ## Configuration
 
-Set your connection string via environment variable (`MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `SQLITE_CONN`, or `DATABASE_URL`) or a local `.env` file:
+Set your connection string via environment variable (`MSSQL_CONN`, `POSTGRES_CONN`, `MYSQL_CONN`, `SQLITE_CONN`, `ORACLE_CONN`, or `DATABASE_URL`) or a local `.env` file:
 
 ```powershell
 # SQL Server / Azure SQL
 $env:MSSQL_CONN = "server=tcp:your-server.database.windows.net,1433;database=yourdb;user=user;password=pass;encrypt=true;trust_server_certificate=false;"
 
-# PostgreSQL / MySQL / SQLite
+# PostgreSQL / MySQL / SQLite / Oracle
 $env:POSTGRES_CONN = "postgres://user:pass@localhost:5432/mydb"
 $env:MYSQL_CONN    = "mysql://user:pass@localhost:3306/mydb"
 $env:SQLITE_CONN   = "sqlite:///path/to/app.sqlite"
+$env:ORACLE_CONN   = "oracle://appuser:pass@localhost:1521/FREEPDB1"
 ```
 
 ## Quick CLI Usage
@@ -80,8 +81,8 @@ sql-extractor schedule --api --port 8080
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--connection` | `$MSSQL_CONN` / `$POSTGRES_CONN` / `$MYSQL_CONN` / `$SQLITE_CONN` / `$DATABASE_URL` | Database connection string |
-| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `adbc`) |
+| `--connection` | `$MSSQL_CONN` / `$POSTGRES_CONN` / `$MYSQL_CONN` / `$SQLITE_CONN` / `$ORACLE_CONN` / `$DATABASE_URL` | Database connection string |
+| `--connector` | `auto` (`$SQL_EXTRACTOR_CONNECTOR`) | Connector backend (`auto`, `tiberius`, `postgres`, `mysql`, `sqlite`, `oracle`, `adbc`) |
 | `--adbc-driver` | `$ADBC_DRIVER` | Explicit ADBC driver name or shared-library path |
 | `--output`, `-o` | `./output` | Output directory or `abfss://` / OneLake URL |
 | `--catalog-dir` | `./catalog` | Directory for persistent catalog state |
@@ -100,7 +101,7 @@ sql-extractor schedule --api --port 8080
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--concurrency` | `4` | Max concurrent tables (`1..=64`) |
-| `--partitions` | `1` (`$SQL_EXTRACTOR_PARTITIONS`) | Parallel ranges per large table (`1..=32`): `ctid` heap pages on PostgreSQL (`relkind = 'r'`) or integer PK ranges |
+| `--partitions` | `1` (`$SQL_EXTRACTOR_PARTITIONS`) | Parallel ranges per large table (`1..=32`): `ctid` heap pages on PostgreSQL (`relkind = 'r'`), `ROWID` block ranges on Oracle heap tables, or integer / `NUMBER(p,0)` PK ranges |
 | `--target-file-size-mb` | unset (`$SQL_EXTRACTOR_TARGET_FILE_SIZE_MB`) | Target Delta Parquet file size in MB (`0` disables rotation) |
 | `--parquet-compression` | `zstd(3)` (`$SQL_EXTRACTOR_PARQUET_COMPRESSION`) | Delta Parquet codec (`zstd`, `zstd(1..=22)`, `snappy`, `gzip`, `lz4`, `uncompressed`) |
 | `--summary-file` | unset (`$SQL_EXTRACTOR_SUMMARY_FILE`) | Write JSON `RunSummary` locally or to Azure Storage (`azure-storage-logs` feature) |

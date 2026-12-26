@@ -392,11 +392,13 @@ pub use oracle_connector::OracleConnector;
 
 ```toml
 [features]
-oracle = ["dep:oracle"]
+oracle = ["dep:oracledb", "dep:rustls"]
 
 [dependencies]
-oracle = { version = "0.5", optional = true }
+oracledb = { version = "26.0.0-beta.7", optional = true }
 ```
+
+*(Note: Oracle support is now implemented in `src/connectors/oracle_connector.rs`, `src/connectors/oracle_dialect.rs`, and `src/connectors/oracle_arrow.rs`.)*
 
 ## Common Connector Tasks
 

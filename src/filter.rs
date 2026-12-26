@@ -885,4 +885,17 @@ mod tests {
 
         assert!(compile_custom_filter("`unclosed > 1", None, &MYSQL_DIALECT).is_err());
     }
+
+    #[test]
+    fn test_oracle_dialect_filter_compilation() {
+        use crate::connectors::oracle_dialect::ORACLE_DIALECT;
+
+        let sql = compile_custom_filter(
+            "WHERE status = 'OPEN' AND is_active = true",
+            None,
+            &ORACLE_DIALECT,
+        )
+        .unwrap();
+        assert_eq!(sql, r#"WHERE ("status" = 'OPEN' AND "is_active" = 1)"#);
+    }
 }

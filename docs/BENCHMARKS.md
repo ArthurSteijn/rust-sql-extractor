@@ -1,6 +1,6 @@
-# Large-Scale Benchmark Results (MSSQL & PostgreSQL → Delta Lake)
+# Large-Scale Benchmark Results (MSSQL, PostgreSQL & Oracle → Delta Lake)
 
-This page documents end-to-end throughput, scaling, and Delta Lake storage benchmarks across **SQL Server** (comparing **v0.4.0** direct Tiberius Arrow builders, parallel PK partitioning, Parquet rotation, and incremental hash-diff merge against the earlier baseline using [`scripts/benchmark-airflow.sh`](../scripts/benchmark-airflow.sh)) and **PostgreSQL 17** (**v0.5.0** pure-Rust binary `COPY` Arrow streaming, `ctid` heap-page partitioning, and default `zstd(3)` Parquet compression).
+This page documents end-to-end throughput, scaling, and Delta Lake storage benchmarks across **SQL Server** (comparing **v0.4.0** direct Tiberius Arrow builders, parallel PK partitioning, Parquet rotation, and incremental hash-diff merge against the earlier baseline using [`scripts/benchmark-airflow.sh`](../scripts/benchmark-airflow.sh)), **PostgreSQL 17** (**v0.5.0** pure-Rust binary `COPY` Arrow streaming, `ctid` heap-page partitioning, and default `zstd(3)` Parquet compression), and **Oracle 26ai Free** (**v0.6.0** pure-Rust `oracledb` Thin driver, Arrow 59 streaming, `DBA_EXTENTS` physical `ROWID` block-range partitioning, and default `zstd(3)` compression).
 
 ---
 
@@ -75,6 +75,26 @@ Measured in local headless Docker containers (`postgres:17-alpine` + `sql-extrac
 
 ---
 
+## 4. 10M Oracle 26ai Free `BENCH.BENCH_ORDERS` (`FullExtract` → Delta)
+
+Measured in local headless Docker containers (`ghcr.io/gvenzl/oracle-free:23-slim-faststart`, capped at 2 server CPUs, + `sql-extractor:headless`) on a **10,000,000-row** synthetic orders table **without a primary key** (`BENCH.BENCH_ORDERS`, 8 columns: `NUMBER(18,0)`, `NUMBER(10,0)`, `VARCHAR2(16)`, `NUMBER(12,2)`, `NUMBER(14,2)`, `VARCHAR2(36)`, `DATE`, `VARCHAR2(64)`; `1,280.56 MB`, `163,912` blocks across `212` extents, `SUM(ORDER_KEY) = 50000005000000`, seeded via direct-path `INSERT /*+ APPEND */` in `25.44s`, with `SELECT ON SYS.DBA_EXTENTS` granted), using `--batch-size 100000 --target-file-size-mb 256 --force-full --no-catalog-save`:
+
+| Configuration | Wall (s) | Extractor (s) | Throughput (rows/s) | Speedup vs `p=1` | Parquet Files | Delta Logs | Delta Size (MB) | Verified Rows |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`oracle` (`p=1`, `zstd(3)`, `fetch=1000`)** | 17.25 | 16.84 | 593,981 | 1.00× | 1 | 2 | 41.06 | 10,000,000 |
+| **`oracle` (`p=2` `ROWID`, `zstd(3)`, `fetch=1000`)** | 10.94 | 10.48 | 954,118 | 1.61× | 2 | 2 | 41.25 | 10,000,000 |
+| **`oracle` (`p=4` `ROWID`, `zstd(3)`, `fetch=1000`)** | 6.88 | 6.44 | **1,553,632** | **2.62×** | 4 | 2 | 42.20 | 10,000,000 |
+| **`oracle` (`p=4` `ROWID`, `zstd(3)`, `fetch=10000`)** | 6.74 | **6.28** | **1,593,069** | **2.68×** | 4 | 2 | 42.20 | 10,000,000 |
+| **`oracle` (`p=4` `ROWID`, `snappy`, `fetch=10000`)** | **6.68** | **6.23** | **1,606,095** | **2.70×** | 4 | 2 | 192.04 | 10,000,000 |
+
+### Highlights (10M Oracle Rows)
+
+- **Physical `ROWID` block-range partitioning (no PK required)**: Using `DBA_EXTENTS` + `ALL_OBJECTS` + `ALL_TABLES` + `DBMS_ROWID.ROWID_CREATE`, `OracleDialect` sliced the `163,912` blocks (`212` extents) into 4 balanced ranges producing **`2,401,688` / `2,468,275` / `2,532,410` / `2,597,627` rows** (within ±3.9% of an ideal 2.5M split), scaling **`2.62×`–`2.70×`** over `p=1` even under Oracle Free's 2-CPU server cap and committing in a single atomic Delta transaction (`2` log versions).
+- **Default `fetch_array_size=1000` is already well-tuned locally**: Default URI settings reach **`1,553,632 rows/s` (`6.44s`)**; raising `fetch_array_size=10000&prefetch_rows=10000` adds **`+2.5%`** on local Docker networking (`6.28s` / `1,593,069 rows/s`) and helps more over higher-latency WAN/cloud links.
+- **Compression note (`zstd(3)` vs `snappy` & dataset compressibility)**: On the same Oracle dataset, default `zstd(3)` cut Delta storage **`4.55×`** compared to `snappy` (`42.20 MB` vs `192.04 MB`) for only `0.05s` extra time. The smaller `42.20 MB` footprint compared to PostgreSQL's `226.77 MB` reflects the synthetic `ORDER_UID` values used in this run (sequential `LPAD`-formatted strings compress tighter than PostgreSQL's `md5(g::text)::uuid`).
+
+---
+
 ## Reproducing the Benchmarks
 
 ### MSSQL + Airflow Benchmark
@@ -107,4 +127,35 @@ Run the standalone PostgreSQL comparison harness (`postgres` binary `COPY` vs `a
 ```bash
 cargo build --release --features postgres,adbc,delta
 ./scripts/benchmark-postgres.sh all
+```
+
+### Oracle 10M Benchmark
+
+Start `ghcr.io/gvenzl/oracle-free:23-slim-faststart`, grant `SELECT ON SYS.DBA_EXTENTS` to the benchmark user (required for physical `ROWID` block-range partitioning; otherwise `sql-extractor` falls back cleanly), seed a 10M-row table, and run `sql-extractor` with `p=4`:
+
+```bash
+docker network create oracle-bench-net
+docker run -d --name sql-extractor-oracle-bench --network oracle-bench-net \
+  -e ORACLE_PASSWORD=StrongOraclePassword123 \
+  -e APP_USER=bench \
+  -e APP_USER_PASSWORD=StrongBenchPassword123 \
+  ghcr.io/gvenzl/oracle-free:23-slim-faststart
+
+# Grant DBA_EXTENTS read access once healthy
+docker exec -i sql-extractor-oracle-bench \
+  sqlplus -s sys/StrongOraclePassword123@//localhost:1521/FREEPDB1 as sysdba <<< \
+  "GRANT SELECT ON SYS.DBA_EXTENTS TO bench;"
+
+# Seed BENCH.BENCH_ORDERS (10M rows), then run advise + extract
+ORACLE_URI="oracle://bench:StrongBenchPassword123@sql-extractor-oracle-bench:1521/FREEPDB1"
+docker run --rm --network oracle-bench-net \
+  -v /tmp/oracle-bench/catalog:/var/lib/sql-extractor/catalog \
+  -v /tmp/oracle-bench/output:/var/lib/sql-extractor/output \
+  sql-extractor:headless \
+  --connection "${ORACLE_URI}?fetch_array_size=10000&prefetch_rows=10000" \
+  --connector oracle --catalog-dir /var/lib/sql-extractor/catalog \
+  --output /var/lib/sql-extractor/output \
+  extract --tables BENCH.BENCH_ORDERS --batch-size 100000 \
+  --force-full --no-catalog-save --partitions 4 \
+  --target-file-size-mb 256 --parquet-compression zstd
 ```

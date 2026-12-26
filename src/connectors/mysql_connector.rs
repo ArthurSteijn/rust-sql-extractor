@@ -20,6 +20,8 @@ static RUSTLS_PROVIDER_INIT: Once = Once::new();
 
 fn ensure_rustls_ring_provider() {
     RUSTLS_PROVIDER_INIT.call_once(|| {
+        // rustls 0.23.49 deprecated ring, kept for ring-only feature builds
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }

@@ -77,26 +77,56 @@ pub fn align_arrow_schema_with_delta(fields: &[Field], delta_schema: &StructType
         .collect()
 }
 
-/// Map SQL column `DATA_TYPE` names (MSSQL, PostgreSQL, MySQL, and SQLite) to the corresponding
-/// Delta Lake primitive type, preserving lossless `Decimal(38, 10)` and `Binary` types.
+/// Return true for Oracle `NUMBER(p,0)` / `NUMBER(p)` types guaranteed to fit in `i64` (`1 <= p <= 18`).
+pub(crate) fn is_oracle_int_number_type(lower: &str) -> bool {
+    let Some(rest) = lower.strip_prefix("number") else {
+        return false;
+    };
+    let rest = rest.trim();
+    let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let mut parts = inner.split(',').map(str::trim);
+    let Some(p) = parts.next().and_then(|s| s.parse::<u8>().ok()) else {
+        return false;
+    };
+    let scale = match parts.next() {
+        Some(s) => match s.parse::<i8>() {
+            Ok(v) => v,
+            Err(_) => return false,
+        },
+        None => 0,
+    };
+    parts.next().is_none() && (1..=18).contains(&p) && scale == 0
+}
+
+/// Map SQL column `DATA_TYPE` names (MSSQL, PostgreSQL, MySQL, SQLite, and Oracle) to the
+/// corresponding Delta Lake primitive type, preserving lossless `Decimal(38, 10)` and `Binary` types.
 pub fn sql_type_to_delta_type(sql_type: &str) -> DeltaDataType {
     let lower = sql_type.trim().to_ascii_lowercase();
+    if is_oracle_int_number_type(&lower) {
+        return DeltaDataType::Primitive(PrimitiveType::Long);
+    }
     let base = lower.split('(').next().unwrap_or(&lower).trim();
     match base {
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "int2" | "int4" | "int8"
         | "integer" | "serial" | "smallserial" | "bigserial" | "oid" => {
             DeltaDataType::Primitive(PrimitiveType::Long)
         }
-        "real" | "float" | "double" | "float4" | "float8" | "double precision" => {
-            DeltaDataType::Primitive(PrimitiveType::Double)
-        }
-        "decimal" | "numeric" | "money" | "smallmoney" => DeltaDataType::Primitive(
+        "real" | "float" | "double" | "float4" | "float8" | "double precision" | "binary_float"
+        | "binary_double" => DeltaDataType::Primitive(PrimitiveType::Double),
+        "decimal" | "numeric" | "money" | "smallmoney" | "number" => DeltaDataType::Primitive(
             PrimitiveType::decimal(DECIMAL_PRECISION, DECIMAL_SCALE as u8)
                 .expect("valid decimal(38, 10)"),
         ),
         "bit" | "bool" | "boolean" => DeltaDataType::Primitive(PrimitiveType::Boolean),
-        "binary" | "varbinary" | "image" | "timestamp" | "rowversion" | "bytea" | "blob"
-        | "tinyblob" | "mediumblob" | "longblob" => DeltaDataType::Primitive(PrimitiveType::Binary),
+        // Exact "timestamp" (no parens) stays Binary for MSSQL rowversion compatibility;
+        // Oracle TIMESTAMP(6) / WITH TIME ZONE variants fall through to String.
+        "timestamp" if lower == "timestamp" => DeltaDataType::Primitive(PrimitiveType::Binary),
+        "binary" | "varbinary" | "image" | "rowversion" | "bytea" | "blob" | "tinyblob"
+        | "mediumblob" | "longblob" | "raw" | "long raw" | "bfile" => {
+            DeltaDataType::Primitive(PrimitiveType::Binary)
+        }
         _ => DeltaDataType::Primitive(PrimitiveType::String),
     }
 }
@@ -697,5 +727,64 @@ mod tests {
             sql_type_to_delta_type("ARRAY"),
             DeltaDataType::Primitive(PrimitiveType::String)
         );
+    }
+
+    #[test]
+    fn test_sql_type_to_delta_type_oracle_types() {
+        let dec = DeltaDataType::Primitive(
+            PrimitiveType::decimal(DECIMAL_PRECISION, DECIMAL_SCALE as u8).unwrap(),
+        );
+        // Integer-like Oracle NUMBER(p,0) / NUMBER(p) with 1 <= p <= 18 -> Long
+        for t in ["NUMBER(10,0)", "NUMBER(18,0)", "NUMBER(10)", "INTEGER"] {
+            assert_eq!(
+                sql_type_to_delta_type(t),
+                DeltaDataType::Primitive(PrimitiveType::Long),
+                "expected Long for {t}"
+            );
+        }
+        // Decimal / oversized / unconstrained NUMBER -> Decimal(38, 10)
+        for t in [
+            "NUMBER(18,4)",
+            "NUMBER(20,0)",
+            "NUMBER",
+            "NUMBER(19,0)",
+            "NUMBER(0,0)",
+        ] {
+            assert_eq!(sql_type_to_delta_type(t), dec, "expected Decimal for {t}");
+        }
+        // Floating point -> Double
+        for t in ["BINARY_FLOAT", "BINARY_DOUBLE"] {
+            assert_eq!(
+                sql_type_to_delta_type(t),
+                DeltaDataType::Primitive(PrimitiveType::Double),
+                "expected Double for {t}"
+            );
+        }
+        // Binary & MSSQL rowversion timestamp -> Binary
+        for t in ["RAW", "RAW(16)", "LONG RAW", "BFILE", "BLOB", "timestamp"] {
+            assert_eq!(
+                sql_type_to_delta_type(t),
+                DeltaDataType::Primitive(PrimitiveType::Binary),
+                "expected Binary for {t}"
+            );
+        }
+        // Oracle timestamps & text/JSON -> String
+        for t in [
+            "TIMESTAMP(6)",
+            "TIMESTAMP(6) WITH TIME ZONE",
+            "TIMESTAMP(6) WITH LOCAL TIME ZONE",
+            "DATE",
+            "VARCHAR2",
+            "NVARCHAR2",
+            "CLOB",
+            "NCLOB",
+            "JSON",
+        ] {
+            assert_eq!(
+                sql_type_to_delta_type(t),
+                DeltaDataType::Primitive(PrimitiveType::String),
+                "expected String for {t}"
+            );
+        }
     }
 }

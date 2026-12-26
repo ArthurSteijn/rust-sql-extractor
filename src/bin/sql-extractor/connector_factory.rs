@@ -6,7 +6,7 @@ use std::sync::Arc;
 /// Database driver backend selection for CLI and Web UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ConnectorKind {
-    /// Automatically choose ADBC for `adbc://`/`driver=`, Postgres for `postgres://`, MySQL for `mysql://`, SQLite for `sqlite:`, otherwise Tiberius.
+    /// Automatically choose ADBC for `adbc://`/`driver=`, Postgres for `postgres://`, MySQL for `mysql://`, SQLite for `sqlite:`, Oracle for `oracle://`/`oracles://`, otherwise Tiberius.
     #[default]
     Auto,
     /// Pure-Rust MSSQL TDS driver (`tiberius`, requires `--features mssql`).
@@ -17,6 +17,8 @@ pub enum ConnectorKind {
     Mysql,
     /// Embedded SQLite driver (`rusqlite`, requires `--features sqlite`).
     Sqlite,
+    /// Pure-Rust Oracle Database Thin driver (`oracledb`, requires `--features oracle`).
+    Oracle,
     /// Apache Arrow ADBC driver manager (requires `--features adbc`).
     Adbc,
 }
@@ -30,6 +32,7 @@ impl ConnectorKind {
             ConnectorKind::Postgres => "postgres",
             ConnectorKind::Mysql => "mysql",
             ConnectorKind::Sqlite => "sqlite",
+            ConnectorKind::Oracle => "oracle",
             ConnectorKind::Adbc => "adbc",
         }
     }
@@ -41,6 +44,7 @@ impl ConnectorKind {
             "postgres" | "postgresql" => Some(ConnectorKind::Postgres),
             "mysql" | "mariadb" => Some(ConnectorKind::Mysql),
             "sqlite" | "sqlite3" => Some(ConnectorKind::Sqlite),
+            "oracle" | "oracledb" => Some(ConnectorKind::Oracle),
             "adbc" => Some(ConnectorKind::Adbc),
             _ => None,
         }
@@ -84,6 +88,16 @@ pub fn is_sqlite_connection_string(conn_str: &str) -> bool {
     lower.starts_with("sqlite://") || lower.starts_with("sqlite:")
 }
 
+/// Detect whether a connection string targets Oracle (`oracle://...` or `oracles://...`),
+/// excluding ADBC connection strings.
+pub fn is_oracle_connection_string(conn_str: &str) -> bool {
+    if is_adbc_connection_string(conn_str) {
+        return false;
+    }
+    let lower = conn_str.trim().to_ascii_lowercase();
+    lower.starts_with("oracle://") || lower.starts_with("oracles://")
+}
+
 /// Detect whether a connection string targets ADBC (`adbc://...` or `driver=...`,
 /// excluding ODBC Driver Manager brace names like `Driver={ODBC Driver 18 for SQL Server}`).
 pub fn is_adbc_connection_string(conn_str: &str) -> bool {
@@ -108,6 +122,9 @@ pub fn is_adbc_connection_string(conn_str: &str) -> bool {
 ///
 /// Auto-selects ADBC for `adbc://...` / non-ODBC `driver=...`,
 /// PostgreSQL for `postgres://` / `postgresql://` / `dbname=...` (when compiled with `postgres`),
+/// MySQL for `mysql://` / `mariadb://` (when compiled with `mysql`),
+/// SQLite for `sqlite://` / `sqlite:` (when compiled with `sqlite`),
+/// Oracle for `oracle://` / `oracles://` (when compiled with `oracle`),
 /// and otherwise Tiberius (MSSQL).
 pub fn resolve_connector_kind(conn_str: &str, kind: ConnectorKind) -> ConnectorKind {
     match kind {
@@ -120,6 +137,8 @@ pub fn resolve_connector_kind(conn_str: &str, kind: ConnectorKind) -> ConnectorK
                 ConnectorKind::Mysql
             } else if cfg!(feature = "sqlite") && is_sqlite_connection_string(conn_str) {
                 ConnectorKind::Sqlite
+            } else if cfg!(feature = "oracle") && is_oracle_connection_string(conn_str) {
+                ConnectorKind::Oracle
             } else {
                 ConnectorKind::Tiberius
             }
@@ -205,6 +224,24 @@ pub fn create_connector(
                 )
             }
         }
+        ConnectorKind::Oracle => {
+            #[cfg(feature = "oracle")]
+            {
+                let _ = adbc_driver;
+                Ok(Arc::new(
+                    rust_sql_extractor::connectors::oracle_connector::OracleConnector::new(
+                        conn_str,
+                    ),
+                ))
+            }
+            #[cfg(not(feature = "oracle"))]
+            {
+                let _ = adbc_driver;
+                anyhow::bail!(
+                    "Oracle connector requested, but binary was built without the 'oracle' feature. Rebuild with --features oracle"
+                )
+            }
+        }
         ConnectorKind::Tiberius => {
             #[cfg(feature = "mssql")]
             {
@@ -219,7 +256,7 @@ pub fn create_connector(
             {
                 let _ = adbc_driver;
                 anyhow::bail!(
-                    "Tiberius MSSQL connector requested, but binary was built without the 'mssql' feature. Rebuild with --features mssql or pass --connector postgres / --connector mysql / --connector sqlite / --connector adbc"
+                    "Tiberius MSSQL connector requested, but binary was built without the 'mssql' feature. Rebuild with --features mssql or pass --connector postgres / --connector mysql / --connector sqlite / --connector oracle / --connector adbc"
                 )
             }
         }
@@ -227,7 +264,7 @@ pub fn create_connector(
     }
 }
 
-/// Mask secrets across ADO-style MSSQL strings, PostgreSQL/MySQL/SQLite URIs, and ADBC URIs.
+/// Mask secrets across ADO-style MSSQL strings, PostgreSQL/MySQL/SQLite/Oracle URIs, and ADBC URIs.
 #[allow(dead_code)]
 pub fn mask_any_connection_string(conn_str: &str) -> String {
     if is_adbc_connection_string(conn_str) {
@@ -262,6 +299,14 @@ pub fn mask_any_connection_string(conn_str: &str) -> String {
             );
         }
     }
+    if is_oracle_connection_string(conn_str) {
+        #[cfg(feature = "oracle")]
+        {
+            return rust_sql_extractor::connectors::oracle_connector::mask_oracle_connection_string(
+                conn_str,
+            );
+        }
+    }
     if conn_str.contains("://") {
         #[cfg(feature = "adbc")]
         {
@@ -280,7 +325,7 @@ pub fn mask_any_connection_string(conn_str: &str) -> String {
     }
 }
 
-/// Extract database name from ADO-style MSSQL strings, PostgreSQL/MySQL/SQLite URIs, or ADBC URIs.
+/// Extract database name from ADO-style MSSQL strings, PostgreSQL/MySQL/SQLite/Oracle URIs, or ADBC URIs.
 #[allow(dead_code)]
 pub fn extract_any_database_name(conn_str: &str) -> Option<String> {
     if is_adbc_connection_string(conn_str) {
@@ -329,6 +374,18 @@ pub fn extract_any_database_name(conn_str: &str) -> Option<String> {
             }
         }
     }
+    if is_oracle_connection_string(conn_str) {
+        #[cfg(feature = "oracle")]
+        {
+            if let Some(db) =
+                rust_sql_extractor::connectors::oracle_connector::extract_oracle_database_name(
+                    conn_str,
+                )
+            {
+                return Some(db);
+            }
+        }
+    }
     if conn_str.contains("://") {
         #[cfg(feature = "adbc")]
         {
@@ -349,7 +406,7 @@ pub fn extract_any_database_name(conn_str: &str) -> Option<String> {
     }
 }
 
-/// Extract server host name from ADO-style MSSQL strings, PostgreSQL/MySQL/SQLite URIs, or ADBC URIs.
+/// Extract server host name from ADO-style MSSQL strings, PostgreSQL/MySQL/SQLite/Oracle URIs, or ADBC URIs.
 #[allow(dead_code)]
 pub fn extract_any_server_name(conn_str: &str) -> String {
     if is_postgres_connection_string(conn_str) {
@@ -372,6 +429,14 @@ pub fn extract_any_server_name(conn_str: &str) -> String {
         #[cfg(feature = "sqlite")]
         {
             return rust_sql_extractor::connectors::sqlite_connector::extract_sqlite_server_name(
+                conn_str,
+            );
+        }
+    }
+    if is_oracle_connection_string(conn_str) {
+        #[cfg(feature = "oracle")]
+        {
+            return rust_sql_extractor::connectors::oracle_connector::extract_oracle_server_name(
                 conn_str,
             );
         }
@@ -517,6 +582,87 @@ mod tests {
             resolve_connector_kind("./local.db", ConnectorKind::Sqlite),
             ConnectorKind::Sqlite
         );
+
+        let expected_auto_oracle = if cfg!(feature = "oracle") {
+            ConnectorKind::Oracle
+        } else {
+            ConnectorKind::Tiberius
+        };
+        assert_eq!(
+            resolve_connector_kind(
+                "oracle://appuser:secret@db.internal:1521/FREEPDB1",
+                ConnectorKind::Auto
+            ),
+            expected_auto_oracle
+        );
+        assert_eq!(
+            resolve_connector_kind(
+                "oracles://appuser:secret@db.internal:1522/FREEPDB1",
+                ConnectorKind::Auto
+            ),
+            expected_auto_oracle
+        );
+        assert_eq!(
+            resolve_connector_kind(
+                "appuser/secret@db.internal:1521/FREEPDB1",
+                ConnectorKind::Oracle
+            ),
+            ConnectorKind::Oracle
+        );
+        assert_eq!(
+            resolve_connector_kind(
+                "adbc://oracle?uri=oracle://appuser:secret@localhost:1521/FREEPDB1",
+                ConnectorKind::Auto
+            ),
+            expected_auto_adbc
+        );
+        assert_eq!(
+            resolve_connector_kind(
+                "driver=oracle;uri=oracle://appuser:secret@localhost:1521/FREEPDB1",
+                ConnectorKind::Auto
+            ),
+            expected_auto_adbc
+        );
+        assert!(!is_oracle_connection_string(
+            "adbc://oracle?uri=oracle://appuser:secret@localhost:1521/FREEPDB1"
+        ));
+        assert!(!is_oracle_connection_string(
+            "driver=oracle;uri=oracle://appuser:secret@localhost:1521/FREEPDB1"
+        ));
+        assert_eq!(ConnectorKind::Oracle.as_str(), "oracle");
+        assert_eq!(
+            ConnectorKind::parse_str("oracle"),
+            Some(ConnectorKind::Oracle)
+        );
+        assert_eq!(
+            ConnectorKind::parse_str("oracledb"),
+            Some(ConnectorKind::Oracle)
+        );
+    }
+
+    #[test]
+    fn test_oracle_mask_and_metadata_extraction() {
+        let uri = "oracle://appuser:s3cr3t@oracle.example.com:1521/FREEPDB1?wallet_password=wpw";
+        let tls_uri = "oracles://appuser:s3cr3t@oracle.example.com:1522/SALESDB";
+
+        #[cfg(feature = "oracle")]
+        {
+            let masked = mask_any_connection_string(uri);
+            assert!(!masked.contains("s3cr3t"));
+            assert!(!masked.contains("wpw"));
+            assert!(masked.contains("********"));
+            assert_eq!(extract_any_database_name(uri).as_deref(), Some("FREEPDB1"));
+            assert_eq!(extract_any_server_name(uri), "oracle.example.com");
+            assert_eq!(
+                extract_any_database_name(tls_uri).as_deref(),
+                Some("SALESDB")
+            );
+            assert_eq!(extract_any_server_name(tls_uri), "oracle.example.com");
+        }
+        #[cfg(not(feature = "oracle"))]
+        {
+            let _ = (uri, tls_uri);
+        }
     }
 
     #[test]
@@ -574,6 +720,19 @@ mod tests {
             let conn = create_connector("sqlite::memory:", ConnectorKind::Auto, None).unwrap();
             assert_eq!(conn.dialect().name(), "sqlite");
             assert_eq!(conn.dialect().default_schema(), "main");
+        }
+
+        #[cfg(feature = "oracle")]
+        {
+            let conn = create_connector(
+                "oracle://appuser:pw@localhost:1521/FREEPDB1",
+                ConnectorKind::Auto,
+                None,
+            )
+            .unwrap();
+            assert_eq!(conn.dialect().name(), "oracle");
+            #[cfg(any(feature = "delta", feature = "adbc"))]
+            assert!(conn.supports_arrow_stream());
         }
     }
 }
