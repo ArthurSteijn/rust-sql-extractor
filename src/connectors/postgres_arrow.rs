@@ -309,6 +309,11 @@ fn append_utf8_binary_value(
             let _ = write!(scratch, "{}", u);
             b.append_value(scratch.as_str());
         }
+        Type::DATE | Type::TIMESTAMP | Type::TIMESTAMPTZ if is_pg_infinity(bytes) => {
+            // chrono cannot represent these, so map them to NULL like special NUMERIC values.
+            tracing::debug!("Mapping Postgres infinite {} to NULL", ty.name());
+            b.append_null();
+        }
         Type::DATE => {
             let d = NaiveDate::from_sql(ty, bytes).map_err(|e| anyhow!("pg DATE decode: {}", e))?;
             scratch.clear();
@@ -371,6 +376,18 @@ fn append_utf8_binary_value(
         }
     }
     Ok(())
+}
+
+/// `infinity` / `-infinity` are sent as the largest / smallest value of the wire integer
+/// (`i32` for DATE, `i64` for TIMESTAMP and TIMESTAMPTZ).
+fn is_pg_infinity(bytes: &[u8]) -> bool {
+    if let Ok(days) = <[u8; 4]>::try_from(bytes) {
+        matches!(i32::from_be_bytes(days), i32::MIN | i32::MAX)
+    } else if let Ok(micros) = <[u8; 8]>::try_from(bytes) {
+        matches!(i64::from_be_bytes(micros), i64::MIN | i64::MAX)
+    } else {
+        false
+    }
 }
 
 fn append_array_json<'a, T: serde::Serialize + FromSql<'a>>(
