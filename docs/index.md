@@ -22,8 +22,8 @@ A high-performance Rust library, CLI, Web UI, and headless container for extract
 Download release archives (`tar.gz` / `zip`) from [GitHub Releases](https://github.com/ArthurSteijn/rust-sql-extractor/releases), or pull the headless container image:
 
 ```bash
-docker pull ghcr.io/arthursteijn/sql-extractor:0.6.0
-docker run --rm ghcr.io/arthursteijn/sql-extractor:0.6.0 --help
+docker pull ghcr.io/arthursteijn/sql-extractor:0.6.1
+docker run --rm ghcr.io/arthursteijn/sql-extractor:0.6.1 --help
 ```
 
 ### Install CLI from Source

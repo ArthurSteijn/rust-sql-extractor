@@ -21,8 +21,8 @@ A Rust library, CLI, and Web UI for extracting structured data from relational d
 Download pre-built binaries from [GitHub Releases](https://github.com/ArthurSteijn/rust-sql-extractor/releases), or pull the headless container image (compiled without the Web UI for Apache Airflow / Kubernetes pipelines):
 
 ```bash
-docker pull ghcr.io/arthursteijn/sql-extractor:0.6.0
-docker run --rm ghcr.io/arthursteijn/sql-extractor:0.6.0 --help
+docker pull ghcr.io/arthursteijn/sql-extractor:0.6.1
+docker run --rm ghcr.io/arthursteijn/sql-extractor:0.6.1 --help
 ```
 
 See [`docs/AIRFLOW.md`](docs/AIRFLOW.md) for Docker Compose, Kubernetes, and ADLS Gen2 / OneLake container deployment guides, and [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for measured **100M-row SQL Server** (`491,586 rows/s` Tiberius `p=4`), **10M-row PostgreSQL 17** (**`1,469,421 rows/s`** `zstd(3)` / **`1,820,773 rows/s`** `snappy` via binary `COPY` + `ctid` `p=4`), and **10M-row Oracle 26ai Free** (**`1,553,632 rows/s`** default / **`1,593,069 rows/s`** tuned `zstd(3)` / **`1,606,095 rows/s`** `snappy` via pure-Rust `oracledb` Thin + `ROWID` `p=4`) benchmarks.

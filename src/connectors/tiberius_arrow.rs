@@ -236,12 +236,17 @@ impl RowBatchBuilder {
                     | ColumnType::NVarchar
                     | ColumnType::Text
                     | ColumnType::NText
-                    | ColumnType::Xml
                     | ColumnType::BigChar,
                 ) => match row.try_get::<&str, _>(idx) {
                     Ok(Some(s)) => b.append_value(s),
                     _ => b.append_null(),
                 },
+                (ColumnBuilder::Utf8(b), ColumnType::Xml) => {
+                    match row.try_get::<&tiberius::xml::XmlData, _>(idx) {
+                        Ok(Some(v)) => b.append_value(v.as_ref()),
+                        _ => b.append_null(),
+                    }
+                }
                 (ColumnBuilder::Utf8(b), ColumnType::Guid) => {
                     match row.get::<tiberius::Uuid, _>(idx) {
                         Some(g) => {

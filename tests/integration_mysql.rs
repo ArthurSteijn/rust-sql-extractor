@@ -522,3 +522,254 @@ async fn test_mysql_delta_e2e_watermark_filter_hash_and_empty() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(feature = "delta")]
+#[tokio::test]
+async fn test_mysql_all_datatypes_and_delta_e2e() -> Result<()> {
+    use deltalake::arrow::array::Int64Array;
+    use deltalake::datafusion::prelude::SessionContext;
+    use rust_sql_extractor::data_extractor::{DataExtractor, ExtractionOptions};
+    use rust_sql_extractor::writers::delta_writer::path_to_url;
+
+    let Some(conn_str) = mysql_conn_or_skip() else {
+        return Ok(());
+    };
+    let _guard = MYSQL_TEST_LOCK.lock().await;
+
+    let connector = MysqlConnector::new(conn_str);
+    exec_sql(&connector, "DROP TABLE IF EXISTS all_types_matrix").await?;
+
+    let test_res: Result<()> = async {
+        exec_sql(
+            &connector,
+            r#"
+            CREATE TABLE all_types_matrix (
+                id INT PRIMARY KEY,
+                c_bool BOOLEAN,
+                c_tinyint TINYINT,
+                c_smallint SMALLINT,
+                c_mediumint MEDIUMINT,
+                c_int INT,
+                c_bigint BIGINT,
+                c_ubigint BIGINT UNSIGNED,
+                c_float FLOAT,
+                c_double DOUBLE,
+                c_decimal DECIMAL(18, 4),
+                c_bit1 BIT(1),
+                c_bit8 BIT(8),
+                c_char CHAR(5),
+                c_varchar VARCHAR(50),
+                c_text TEXT,
+                c_binary BINARY(4),
+                c_varbinary VARBINARY(32),
+                c_blob BLOB,
+                c_enum ENUM('alpha', 'beta'),
+                c_set SET('read', 'write', 'exec'),
+                c_json JSON,
+                c_year YEAR,
+                c_date DATE,
+                c_time TIME(3),
+                c_datetime DATETIME(6),
+                c_timestamp TIMESTAMP(6) NULL
+            )
+            "#,
+        )
+        .await?;
+
+        exec_sql(
+            &connector,
+            r#"
+            INSERT INTO all_types_matrix VALUES
+            (
+                1,
+                TRUE,
+                -42,
+                -1234,
+                123456,
+                654321,
+                9000000000000,
+                42,
+                1.5,
+                3.25,
+                12345.6789,
+                b'1',
+                b'10101010',
+                'abc',
+                'Café',
+                'Hello 🚀 日本語',
+                0xDEADBEEF,
+                UNHEX('CAFEBABE'),
+                UNHEX('01020304'),
+                'beta',
+                'read,exec',
+                JSON_OBJECT('k', 'v', 'n', 1),
+                2026,
+                '2026-03-04',
+                '100:05:06.250',
+                '2026-03-04 09:08:07.123456',
+                '2026-03-04 09:08:07.500000'
+            ),
+            (
+                2,
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, NULL, NULL
+            ),
+            (
+                3,
+                FALSE,
+                127,
+                NULL, NULL, NULL, NULL,
+                18446744073709551615,
+                NULL, NULL, NULL,
+                b'0',
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, '-12:30:45.125', NULL, NULL
+            )
+            "#,
+        )
+        .await?;
+
+        let mut stream = connector.query_batches(
+            "all_types_matrix",
+            "SELECT * FROM all_types_matrix ORDER BY id",
+            10,
+        );
+        let batch = stream.next().await.transpose()?.expect("all_types batch");
+        assert_eq!(batch.rows.len(), 3);
+        let r1 = &batch.rows[0];
+        let r2 = &batch.rows[1];
+        let r3 = &batch.rows[2];
+
+        assert_eq!(r1.get("c_bool"), Some(&CellValue::Bool(true)));
+        assert_eq!(r1.get("c_tinyint"), Some(&CellValue::Int64(-42)));
+        assert_eq!(r1.get("c_smallint"), Some(&CellValue::Int64(-1234)));
+        assert_eq!(r1.get("c_mediumint"), Some(&CellValue::Int64(123_456)));
+        assert_eq!(r1.get("c_int"), Some(&CellValue::Int64(654_321)));
+        assert_eq!(
+            r1.get("c_bigint"),
+            Some(&CellValue::Int64(9_000_000_000_000))
+        );
+        assert_eq!(r1.get("c_ubigint"), Some(&CellValue::Int64(42)));
+        assert_eq!(r1.get("c_float"), Some(&CellValue::Float64(1.5)));
+        assert_eq!(r1.get("c_double"), Some(&CellValue::Float64(3.25)));
+        assert_eq!(
+            r1.get("c_decimal"),
+            Some(&CellValue::Decimal(Decimal::from_str("12345.6789")?))
+        );
+        assert_eq!(r1.get("c_bit1"), Some(&CellValue::Bool(true)));
+        assert_eq!(r1.get("c_bit8"), Some(&CellValue::Bytes(vec![0b1010_1010])));
+        assert_eq!(
+            r1.get("c_char").and_then(|v| v.as_str()).map(str::trim),
+            Some("abc")
+        );
+        assert_eq!(r1.get("c_varchar"), Some(&CellValue::Str("Café".into())));
+        assert_eq!(
+            r1.get("c_text"),
+            Some(&CellValue::Str("Hello 🚀 日本語".into()))
+        );
+        assert_eq!(
+            r1.get("c_binary"),
+            Some(&CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]))
+        );
+        assert_eq!(
+            r1.get("c_varbinary"),
+            Some(&CellValue::Bytes(vec![0xCA, 0xFE, 0xBA, 0xBE]))
+        );
+        assert_eq!(
+            r1.get("c_blob"),
+            Some(&CellValue::Bytes(vec![0x01, 0x02, 0x03, 0x04]))
+        );
+        assert_eq!(r1.get("c_enum"), Some(&CellValue::Str("beta".into())));
+        assert_eq!(r1.get("c_set"), Some(&CellValue::Str("read,exec".into())));
+        assert!(
+            r1.get("c_json")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("\"k\"") && s.contains("\"v\""))
+        );
+        assert_eq!(r1.get("c_year"), Some(&CellValue::Int64(2026)));
+        assert_eq!(r1.get("c_date"), Some(&CellValue::Str("2026-03-04".into())));
+        assert_eq!(
+            r1.get("c_time"),
+            Some(&CellValue::Str("100:05:06.250".into()))
+        );
+        assert_eq!(
+            r1.get("c_datetime"),
+            Some(&CellValue::Str("2026-03-04 09:08:07.123456".into()))
+        );
+        assert_eq!(
+            r1.get("c_timestamp"),
+            Some(&CellValue::Str("2026-03-04 09:08:07.500000".into()))
+        );
+
+        for col in r2.columns() {
+            if col != "id" {
+                assert_eq!(r2.get(col), Some(&CellValue::Null), "row 2 col {col}");
+            }
+        }
+
+        assert_eq!(r3.get("c_bool"), Some(&CellValue::Bool(false)));
+        assert_eq!(r3.get("c_tinyint"), Some(&CellValue::Int64(127)));
+        assert_eq!(
+            r3.get("c_ubigint"),
+            Some(&CellValue::Str("18446744073709551615".into()))
+        );
+        assert_eq!(r3.get("c_bit1"), Some(&CellValue::Bool(false)));
+        assert_eq!(
+            r3.get("c_time"),
+            Some(&CellValue::Str("-12:30:45.125".into()))
+        );
+
+        // Delta Lake write
+        let root = common::create_test_output_dir("mysql_all_types_delta").await?;
+        let _ = fs::remove_dir_all(&root).await;
+        fs::create_dir_all(&root).await?;
+        let out_dir = root.join("output");
+        let cat_dir = root.join("catalog");
+        let mut cat = Catalog::new(&cat_dir);
+        cat.refresh(&connector).await?;
+        let entry = cat
+            .entries()
+            .iter()
+            .find(|e| e.table == "all_types_matrix")
+            .unwrap()
+            .clone();
+        let extractor = DataExtractor::new(&connector, out_dir.to_string_lossy());
+        let res = extractor
+            .extract_from_catalog(
+                &entry,
+                &ExtractionOptions {
+                    batch_size: 10,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(res.rows_extracted, 3);
+
+        let url = path_to_url(
+            &out_dir
+                .join(&entry.schema)
+                .join("all_types_matrix")
+                .to_string_lossy(),
+        )?;
+        let table = deltalake::open_table(url).await?;
+        let ctx = SessionContext::new();
+        table.update_datafusion_session(&ctx.state())?;
+        ctx.register_table("t", table.table_provider().await?)?;
+        let batches = ctx.sql("SELECT COUNT(*) FROM t").await?.collect().await?;
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        let _ = fs::remove_dir_all(&root).await;
+        assert_eq!(count, 3);
+
+        Ok(())
+    }
+    .await;
+
+    let _ = exec_sql(&connector, "DROP TABLE IF EXISTS all_types_matrix").await;
+    test_res
+}

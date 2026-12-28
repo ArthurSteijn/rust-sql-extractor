@@ -906,3 +906,353 @@ async fn test_oracle_rowid_and_pk_partitioned_extraction_e2e() -> Result<()> {
     let _ = fs::remove_dir_all(&root).await;
     Ok(())
 }
+
+#[cfg(feature = "delta")]
+#[tokio::test]
+async fn test_oracle_all_datatypes_arrow_row_parity_and_delta_e2e() -> Result<()> {
+    use arrow_array::{
+        Array, BinaryArray, BooleanArray, Decimal128Array, Float64Array, Int64Array, StringArray,
+    };
+    use deltalake::datafusion::prelude::SessionContext;
+    use rust_sql_extractor::catalog::Catalog;
+    use rust_sql_extractor::data_extractor::{DataExtractor, ExtractionOptions};
+    use rust_sql_extractor::writers::delta_writer::path_to_url;
+
+    let Some(conn_str) = oracle_conn_or_skip() else {
+        return Ok(());
+    };
+    let _guard = ORACLE_TEST_LOCK.lock().await;
+
+    let connector = OracleConnector::new(conn_str);
+    exec_sql(&connector, &drop_table_plsql("ALL_TYPES_MATRIX")).await?;
+
+    let test_res: Result<()> = async {
+        exec_sql(
+            &connector,
+            r#"
+            CREATE TABLE ALL_TYPES_MATRIX (
+                ID NUMBER(10) PRIMARY KEY,
+                C_NUM_INT NUMBER(18, 0),
+                C_NUM_DEC NUMBER(18, 4),
+                C_NUM_UNCONSTRAINED NUMBER,
+                C_BFLOAT BINARY_FLOAT,
+                C_BDOUBLE BINARY_DOUBLE,
+                C_BOOL BOOLEAN,
+                C_CHAR CHAR(5),
+                C_NCHAR NCHAR(5),
+                C_VARCHAR2 VARCHAR2(50),
+                C_NVARCHAR2 NVARCHAR2(50),
+                C_CLOB CLOB,
+                C_NCLOB NCLOB,
+                C_RAW RAW(16),
+                C_BLOB BLOB,
+                C_DATE DATE,
+                C_TS TIMESTAMP(6),
+                C_TSTZ TIMESTAMP(6) WITH TIME ZONE,
+                C_TSLTZ TIMESTAMP(6) WITH LOCAL TIME ZONE,
+                C_IV_YM INTERVAL YEAR(4) TO MONTH,
+                C_IV_DS INTERVAL DAY(4) TO SECOND(6),
+                C_JSON JSON
+            )
+            "#,
+        )
+        .await?;
+
+        exec_sql(
+            &connector,
+            r#"
+            INSERT INTO ALL_TYPES_MATRIX VALUES (
+                1,
+                -9000000000000,
+                12345.6789,
+                -42.5,
+                1.5F,
+                3.25D,
+                TRUE,
+                'abc',
+                N'éé',
+                'hello',
+                N'Café 日本語',
+                'clob text',
+                N'nclob 日本語',
+                HEXTORAW('DEADBEEF'),
+                TO_BLOB(HEXTORAW('CAFEBABE')),
+                DATE '2026-03-04',
+                TIMESTAMP '2026-03-04 09:08:07.125000',
+                TIMESTAMP '2026-03-04 09:08:07.500000 +02:00',
+                TIMESTAMP '2026-03-04 09:08:07.250000 +00:00',
+                INTERVAL '2-6' YEAR TO MONTH,
+                INTERVAL '3 04:05:06.123456' DAY TO SECOND,
+                JSON('{"k":"v","n":42}')
+            )
+            "#,
+        )
+        .await?;
+
+        exec_sql(
+            &connector,
+            r#"
+            INSERT INTO ALL_TYPES_MATRIX VALUES (
+                2,
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+            )
+            "#,
+        )
+        .await?;
+
+        exec_sql(
+            &connector,
+            r#"
+            INSERT INTO ALL_TYPES_MATRIX VALUES (
+                3,
+                NULL, NULL, NULL, BINARY_FLOAT_INFINITY, BINARY_DOUBLE_NAN, FALSE,
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                INTERVAL '-1-3' YEAR TO MONTH,
+                INTERVAL '-2 01:02:03.500000' DAY TO SECOND,
+                NULL
+            )
+            "#,
+        )
+        .await?;
+
+        // 1. Row path (query_batches)
+        let mut row_stream = connector.query_batches(
+            "ALL_TYPES_MATRIX",
+            "SELECT * FROM ALL_TYPES_MATRIX ORDER BY ID",
+            10,
+        );
+        let row_batch = row_stream.next().await.transpose()?.expect("row batch");
+        assert_eq!(row_batch.rows.len(), 3);
+        let r1 = &row_batch.rows[0];
+        let r2 = &row_batch.rows[1];
+        let r3 = &row_batch.rows[2];
+
+        assert_eq!(
+            r1.get("C_NUM_INT"),
+            Some(&CellValue::Int64(-9_000_000_000_000))
+        );
+        assert_eq!(
+            r1.get("C_NUM_DEC"),
+            Some(&CellValue::Decimal(Decimal::from_str("12345.6789")?))
+        );
+        assert_eq!(
+            r1.get("C_NUM_UNCONSTRAINED"),
+            Some(&CellValue::Decimal(Decimal::from_str("-42.5")?))
+        );
+        assert_eq!(r1.get("C_BFLOAT"), Some(&CellValue::Float64(1.5)));
+        assert_eq!(r1.get("C_BDOUBLE"), Some(&CellValue::Float64(3.25)));
+        assert_eq!(r1.get("C_BOOL"), Some(&CellValue::Bool(true)));
+        assert_eq!(r1.get("C_CHAR"), Some(&CellValue::Str("abc  ".into())));
+        assert_eq!(r1.get("C_NCHAR"), Some(&CellValue::Str("éé   ".into())));
+        assert_eq!(r1.get("C_VARCHAR2"), Some(&CellValue::Str("hello".into())));
+        assert_eq!(
+            r1.get("C_NVARCHAR2"),
+            Some(&CellValue::Str("Café 日本語".into()))
+        );
+        assert_eq!(r1.get("C_CLOB"), Some(&CellValue::Str("clob text".into())));
+        assert_eq!(
+            r1.get("C_NCLOB"),
+            Some(&CellValue::Str("nclob 日本語".into()))
+        );
+        assert_eq!(
+            r1.get("C_RAW"),
+            Some(&CellValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]))
+        );
+        assert_eq!(
+            r1.get("C_BLOB"),
+            Some(&CellValue::Bytes(vec![0xCA, 0xFE, 0xBA, 0xBE]))
+        );
+        assert!(
+            r1.get("C_DATE")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("2026-03-04"))
+        );
+        assert!(
+            r1.get("C_TS")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("2026-03-04") && s.contains("09:08:07"))
+        );
+        assert!(
+            r1.get("C_TSTZ")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("2026-03-04T07:08:07") && s.ends_with('Z')),
+            "Unexpected C_TSTZ value: {:?}",
+            r1.get("C_TSTZ")
+        );
+        assert!(
+            r1.get("C_TSLTZ")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("2026-03-04"))
+        );
+        assert_eq!(r1.get("C_IV_YM"), Some(&CellValue::Str("P2Y6M".into())));
+        assert!(
+            r1.get("C_IV_DS")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("P3DT4H5M6.123456") && s.ends_with('S')),
+            "Unexpected C_IV_DS value: {:?}",
+            r1.get("C_IV_DS")
+        );
+        assert!(
+            r1.get("C_JSON")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains("\"k\":\"v\"") && s.contains("\"n\":42"))
+        );
+
+        for col in r2.columns() {
+            if col != "ID" {
+                assert_eq!(r2.get(col), Some(&CellValue::Null), "row 2 col {col}");
+            }
+        }
+        assert!(matches!(
+            r3.get("C_BFLOAT"),
+            Some(CellValue::Float64(f)) if f.is_infinite() && f.is_sign_positive()
+        ));
+        assert!(matches!(
+            r3.get("C_BDOUBLE"),
+            Some(CellValue::Float64(f)) if f.is_nan()
+        ));
+        assert_eq!(r3.get("C_BOOL"), Some(&CellValue::Bool(false)));
+        assert!(
+            r3.get("C_IV_YM")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains('-'))
+        );
+        assert!(
+            r3.get("C_IV_DS")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains('-'))
+        );
+
+        // 2. Native Arrow 59 stream parity
+        let mut arrow_stream = connector
+            .query_record_batches(
+                "ALL_TYPES_MATRIX",
+                "SELECT * FROM ALL_TYPES_MATRIX ORDER BY ID",
+                10,
+            )
+            .expect("OracleConnector supports Arrow");
+        let rb = arrow_stream.next().await.transpose()?.expect("arrow batch");
+        assert_eq!(rb.num_rows(), 3);
+
+        let i64_col = |n: &str| {
+            rb.column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+        };
+        let dec_col = |n: &str| {
+            rb.column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+        };
+        let f64_col = |n: &str| {
+            rb.column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+        };
+        let bool_col = |n: &str| {
+            rb.column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap()
+        };
+        let str_col = |n: &str| {
+            rb.column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        };
+        let bin_col = |n: &str| {
+            rb.column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+        };
+
+        assert_eq!(i64_col("C_NUM_INT").value(0), -9_000_000_000_000);
+        assert_eq!(dec_col("C_NUM_DEC").value(0), 123_456_789_000_000i128);
+        assert_eq!(
+            dec_col("C_NUM_UNCONSTRAINED").value(0),
+            -425_000_000_000i128
+        );
+        assert!((f64_col("C_BFLOAT").value(0) - 1.5).abs() < f64::EPSILON);
+        assert!(f64_col("C_BFLOAT").value(2).is_infinite());
+        assert!((f64_col("C_BDOUBLE").value(0) - 3.25).abs() < f64::EPSILON);
+        assert!(f64_col("C_BDOUBLE").value(2).is_nan());
+        assert!(bool_col("C_BOOL").value(0));
+        assert!(!bool_col("C_BOOL").value(2));
+        assert_eq!(str_col("C_NVARCHAR2").value(0), "Café 日本語");
+        assert_eq!(str_col("C_NCLOB").value(0), "nclob 日本語");
+        assert_eq!(bin_col("C_RAW").value(0), &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(bin_col("C_BLOB").value(0), &[0xCA, 0xFE, 0xBA, 0xBE]);
+        assert!(str_col("C_JSON").value(0).contains("\"k\":\"v\""));
+        for col_idx in 1..rb.num_columns() {
+            assert!(
+                rb.column(col_idx).is_null(1),
+                "Arrow column {} should be NULL on row 2",
+                rb.schema().field(col_idx).name()
+            );
+        }
+
+        // 3. Delta Lake write
+        let root = common::create_test_output_dir("oracle_all_types_delta").await?;
+        let _ = fs::remove_dir_all(&root).await;
+        fs::create_dir_all(&root).await?;
+        let out_dir = root.join("output");
+        let cat_dir = root.join("catalog");
+        let mut cat = Catalog::new(&cat_dir);
+        cat.refresh(&connector).await?;
+        let entry = cat
+            .entries()
+            .iter()
+            .find(|e| e.table == "ALL_TYPES_MATRIX")
+            .unwrap()
+            .clone();
+        let extractor = DataExtractor::new(&connector, out_dir.to_string_lossy());
+        let res = extractor
+            .extract_from_catalog(
+                &entry,
+                &ExtractionOptions {
+                    batch_size: 10,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(res.rows_extracted, 3);
+
+        let url = path_to_url(
+            &out_dir
+                .join(&entry.schema)
+                .join("ALL_TYPES_MATRIX")
+                .to_string_lossy(),
+        )?;
+        let table = deltalake::open_table(url).await?;
+        let ctx = SessionContext::new();
+        table.update_datafusion_session(&ctx.state())?;
+        ctx.register_table("t", table.table_provider().await?)?;
+        let batches = ctx.sql("SELECT COUNT(*) FROM t").await?.collect().await?;
+        let count = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<deltalake::arrow::array::Int64Array>()
+            .unwrap()
+            .value(0);
+        let _ = fs::remove_dir_all(&root).await;
+        assert_eq!(count, 3);
+
+        Ok(())
+    }
+    .await;
+
+    let _ = exec_sql(&connector, &drop_table_plsql("ALL_TYPES_MATRIX")).await;
+    test_res
+}

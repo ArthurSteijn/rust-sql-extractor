@@ -1,4 +1,7 @@
-use crate::connectors::postgres_connector::{RawPgFallback, decode_special_pg_numeric};
+use crate::connectors::postgres_connector::{
+    RawPgFallback, decode_pg_bit, decode_pg_inet, decode_pg_interval, decode_pg_macaddr,
+    decode_pg_macaddr8, decode_pg_timetz, decode_special_pg_numeric,
+};
 use crate::connectors::{ARROW_DECIMAL_PRECISION, ARROW_DECIMAL_SCALE, scale_decimal_to_i128};
 use anyhow::{Result, anyhow, bail};
 use arrow_array::RecordBatch;
@@ -309,8 +312,9 @@ fn append_utf8_binary_value(
             let _ = write!(scratch, "{}", u);
             b.append_value(scratch.as_str());
         }
-        Type::DATE | Type::TIMESTAMP | Type::TIMESTAMPTZ if is_pg_infinity(bytes) => {
-            // chrono cannot represent these, so map them to NULL like special NUMERIC values.
+        Type::DATE | Type::TIMESTAMP | Type::TIMESTAMPTZ if is_pg_infinity(ty, bytes) => {
+            // chrono cannot represent Postgres +/-infinity, so map them to NULL
+            // like special NUMERIC values (and matching the row path).
             tracing::debug!("Mapping Postgres infinite {} to NULL", ty.name());
             b.append_null();
         }
@@ -337,6 +341,25 @@ fn append_utf8_binary_value(
             let dt = DateTime::<Utc>::from_sql(ty, bytes)
                 .map_err(|e| anyhow!("pg TIMESTAMPTZ decode: {}", e))?;
             b.append_value(dt.to_rfc3339());
+        }
+        Type::TIMETZ => {
+            b.append_value(decode_pg_timetz(bytes)?);
+        }
+        Type::INTERVAL => match decode_pg_interval(bytes)? {
+            Some(s) => b.append_value(s),
+            None => b.append_null(),
+        },
+        Type::INET | Type::CIDR => {
+            b.append_value(decode_pg_inet(bytes)?);
+        }
+        Type::MACADDR => {
+            b.append_value(decode_pg_macaddr(bytes)?);
+        }
+        Type::MACADDR8 => {
+            b.append_value(decode_pg_macaddr8(bytes)?);
+        }
+        Type::BIT | Type::VARBIT => {
+            b.append_value(decode_pg_bit(bytes)?);
         }
         Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => append_array_json::<String>(b, ty, bytes),
         Type::INT4_ARRAY => append_array_json::<i32>(b, ty, bytes),
@@ -379,14 +402,14 @@ fn append_utf8_binary_value(
 }
 
 /// `infinity` / `-infinity` are sent as the largest / smallest value of the wire integer
-/// (`i32` for DATE, `i64` for TIMESTAMP and TIMESTAMPTZ).
-fn is_pg_infinity(bytes: &[u8]) -> bool {
-    if let Ok(days) = <[u8; 4]>::try_from(bytes) {
-        matches!(i32::from_be_bytes(days), i32::MIN | i32::MAX)
-    } else if let Ok(micros) = <[u8; 8]>::try_from(bytes) {
-        matches!(i64::from_be_bytes(micros), i64::MIN | i64::MAX)
-    } else {
-        false
+/// (`i32` for `DATE`, `i64` for `TIMESTAMP` and `TIMESTAMPTZ`).
+fn is_pg_infinity(ty: &Type, bytes: &[u8]) -> bool {
+    match *ty {
+        Type::DATE => <[u8; 4]>::try_from(bytes)
+            .is_ok_and(|days| matches!(i32::from_be_bytes(days), i32::MIN | i32::MAX)),
+        Type::TIMESTAMP | Type::TIMESTAMPTZ => <[u8; 8]>::try_from(bytes)
+            .is_ok_and(|micros| matches!(i64::from_be_bytes(micros), i64::MIN | i64::MAX)),
+        _ => false,
     }
 }
 
@@ -783,5 +806,318 @@ mod tests {
         critical_hdr.extend_from_slice(&0i32.to_be_bytes());
         let mut p2 = PgBinaryCopyParser::new();
         assert!(p2.push_chunk(&critical_hdr, &mut builder).is_err());
+    }
+
+    #[test]
+    fn test_pgcopy_parser_maps_infinite_dates_and_timestamps_to_null() {
+        let d = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let nt = NaiveTime::from_hms_opt(10, 0, 0).unwrap();
+        let ndt = NaiveDateTime::new(d, nt);
+        let tz = DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc);
+
+        let cols = vec![
+            ("d".to_string(), Type::DATE),
+            ("ts".to_string(), Type::TIMESTAMP),
+            ("tz".to_string(), Type::TIMESTAMPTZ),
+        ];
+
+        let stream_bytes = encode_pgcopy_stream(&[
+            vec![
+                Some((&Type::DATE, pg_bin(&Type::DATE, &d))),
+                Some((&Type::TIMESTAMP, pg_bin(&Type::TIMESTAMP, &ndt))),
+                Some((&Type::TIMESTAMPTZ, pg_bin(&Type::TIMESTAMPTZ, &tz))),
+            ],
+            vec![
+                Some((&Type::DATE, i32::MAX.to_be_bytes().to_vec())),
+                Some((&Type::TIMESTAMP, i64::MAX.to_be_bytes().to_vec())),
+                Some((&Type::TIMESTAMPTZ, i64::MAX.to_be_bytes().to_vec())),
+            ],
+            vec![
+                Some((&Type::DATE, i32::MIN.to_be_bytes().to_vec())),
+                Some((&Type::TIMESTAMP, i64::MIN.to_be_bytes().to_vec())),
+                Some((&Type::TIMESTAMPTZ, i64::MIN.to_be_bytes().to_vec())),
+            ],
+        ]);
+
+        let mut parser = PgBinaryCopyParser::new();
+        let mut builder = PgRowBatchBuilder::from_names_and_types(&cols, 16);
+        parser.push_chunk(&stream_bytes, &mut builder).unwrap();
+        assert!(parser.is_eof());
+        parser.finish().unwrap();
+
+        let batch = builder.finish_batch().unwrap();
+        assert_eq!(batch.num_rows(), 3);
+
+        for (name, expected_first) in [
+            ("d", "2026-01-01"),
+            ("ts", "2026-01-01T10:00:00"),
+            ("tz", "2026-01-01T10:00:00+00:00"),
+        ] {
+            let col = batch
+                .column_by_name(name)
+                .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                .unwrap();
+            assert_eq!(col.value(0), expected_first);
+            assert!(col.is_null(1), "{name}: infinity should be NULL");
+            assert!(col.is_null(2), "{name}: -infinity should be NULL");
+        }
+
+        // Non-infinity out-of-range DATE must still error.
+        let mut b = PgRowBatchBuilder::from_names_and_types(&[("d".into(), Type::DATE)], 8);
+        assert!(
+            b.append_binary_field(0, Some(&(i32::MAX - 1).to_be_bytes()))
+                .is_err()
+        );
+
+        // Wrong byte width for DATE (8-byte i64::MAX) must still error.
+        let mut b = PgRowBatchBuilder::from_names_and_types(&[("d".into(), Type::DATE)], 8);
+        assert!(
+            b.append_binary_field(0, Some(&i64::MAX.to_be_bytes()))
+                .is_err()
+        );
+
+        // Wrong byte width for TIMESTAMP (4-byte i32::MAX) must still error.
+        let mut b = PgRowBatchBuilder::from_names_and_types(&[("ts".into(), Type::TIMESTAMP)], 8);
+        assert!(
+            b.append_binary_field(0, Some(&i32::MAX.to_be_bytes()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_pgcopy_parser_decodes_extended_scalar_network_bit_and_array_types() {
+        let uid1 = uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let t = NaiveTime::from_hms_micro_opt(9, 8, 7, 125_000).unwrap();
+
+        let mut timetz_bytes = Vec::with_capacity(12);
+        timetz_bytes.extend_from_slice(&((9 * 3600 + 8 * 60 + 7) * 1_000_000i64).to_be_bytes());
+        timetz_bytes.extend_from_slice(&(-7200i32).to_be_bytes());
+
+        let mut interval_bytes = Vec::with_capacity(16);
+        interval_bytes.extend_from_slice(&((2 * 3600 + 30 * 60) * 1_000_000i64).to_be_bytes());
+        interval_bytes.extend_from_slice(&5i32.to_be_bytes());
+        interval_bytes.extend_from_slice(&14i32.to_be_bytes());
+
+        let mut interval_inf = Vec::with_capacity(16);
+        interval_inf.extend_from_slice(&i64::MAX.to_be_bytes());
+        interval_inf.extend_from_slice(&i32::MAX.to_be_bytes());
+        interval_inf.extend_from_slice(&i32::MAX.to_be_bytes());
+
+        let mut bit5 = 5i32.to_be_bytes().to_vec();
+        bit5.push(0b1011_0000);
+        let mut varbit7 = 7i32.to_be_bytes().to_vec();
+        varbit7.push(0b1100_1010);
+
+        let num_nan = [0u8, 0, 0, 0, 0xC0, 0x00, 0, 0].to_vec();
+        let num_inf = [0u8, 0, 0, 0, 0xD0, 0x00, 0, 0].to_vec();
+        let num_ninf = [0u8, 0, 0, 0, 0xF0, 0x00, 0, 0].to_vec();
+
+        let cols = vec![
+            ("i2".to_string(), Type::INT2),
+            ("i4".to_string(), Type::INT4),
+            ("oid".to_string(), Type::OID),
+            ("f4".to_string(), Type::FLOAT4),
+            ("f8".to_string(), Type::FLOAT8),
+            ("num".to_string(), Type::NUMERIC),
+            ("t".to_string(), Type::TIME),
+            ("tz".to_string(), Type::TIMETZ),
+            ("iv".to_string(), Type::INTERVAL),
+            ("inet".to_string(), Type::INET),
+            ("cidr".to_string(), Type::CIDR),
+            ("mac".to_string(), Type::MACADDR),
+            ("mac8".to_string(), Type::MACADDR8),
+            ("b".to_string(), Type::BIT),
+            ("vb".to_string(), Type::VARBIT),
+            ("j".to_string(), Type::JSON),
+            ("bp".to_string(), Type::BPCHAR),
+            ("i8_arr".to_string(), Type::INT8_ARRAY),
+            ("f8_arr".to_string(), Type::FLOAT8_ARRAY),
+            ("b_arr".to_string(), Type::BOOL_ARRAY),
+            ("u_arr".to_string(), Type::UUID_ARRAY),
+        ];
+
+        let i8_arr: Vec<Option<i64>> = vec![Some(1), None, Some(-9)];
+        let f8_arr: Vec<Option<f64>> = vec![Some(1.5), None, Some(-2.25)];
+        let b_arr: Vec<Option<bool>> = vec![Some(true), None, Some(false)];
+        let u_arr: Vec<Option<uuid::Uuid>> = vec![Some(uid1), None];
+
+        let stream_bytes = encode_pgcopy_stream(&[
+            vec![
+                Some((&Type::INT2, (-7i16).to_be_bytes().to_vec())),
+                Some((&Type::INT4, 123i32.to_be_bytes().to_vec())),
+                Some((&Type::OID, 4242u32.to_be_bytes().to_vec())),
+                Some((&Type::FLOAT4, 1.5f32.to_be_bytes().to_vec())),
+                Some((&Type::FLOAT8, f64::NAN.to_be_bytes().to_vec())),
+                Some((&Type::NUMERIC, num_nan)),
+                Some((&Type::TIME, pg_bin(&Type::TIME, &t))),
+                Some((&Type::TIMETZ, timetz_bytes)),
+                Some((&Type::INTERVAL, interval_bytes)),
+                Some((&Type::INET, vec![2, 32, 0, 4, 192, 168, 0, 1])),
+                Some((&Type::CIDR, vec![2, 24, 1, 4, 10, 1, 2, 0])),
+                Some((&Type::MACADDR, vec![0x08, 0x00, 0x2b, 0x01, 0x02, 0x03])),
+                Some((
+                    &Type::MACADDR8,
+                    vec![0x08, 0x00, 0x2b, 0x01, 0x02, 0x03, 0x04, 0x05],
+                )),
+                Some((&Type::BIT, bit5)),
+                Some((&Type::VARBIT, varbit7)),
+                Some((&Type::JSON, br#"{"a":1}"#.to_vec())),
+                Some((&Type::BPCHAR, b"hi  ".to_vec())),
+                Some((&Type::INT8_ARRAY, pg_bin(&Type::INT8_ARRAY, &i8_arr))),
+                Some((&Type::FLOAT8_ARRAY, pg_bin(&Type::FLOAT8_ARRAY, &f8_arr))),
+                Some((&Type::BOOL_ARRAY, pg_bin(&Type::BOOL_ARRAY, &b_arr))),
+                Some((&Type::UUID_ARRAY, pg_bin(&Type::UUID_ARRAY, &u_arr))),
+            ],
+            vec![
+                None,
+                None,
+                None,
+                Some((&Type::FLOAT4, f32::INFINITY.to_be_bytes().to_vec())),
+                Some((&Type::FLOAT8, f64::NEG_INFINITY.to_be_bytes().to_vec())),
+                Some((&Type::NUMERIC, num_inf)),
+                None,
+                None,
+                Some((&Type::INTERVAL, interval_inf)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            vec![
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some((&Type::NUMERIC, num_ninf)),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        ]);
+
+        let mut parser = PgBinaryCopyParser::new();
+        let mut builder = PgRowBatchBuilder::from_names_and_types(&cols, 16);
+        parser.push_chunk(&stream_bytes, &mut builder).unwrap();
+        assert!(parser.is_eof());
+        parser.finish().unwrap();
+
+        let batch = builder.finish_batch().unwrap();
+        assert_eq!(batch.num_rows(), 3);
+
+        let get_str = |name: &str, row: usize| -> String {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(row)
+                .to_string()
+        };
+
+        assert_eq!(
+            batch
+                .column_by_name("i2")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            -7
+        );
+        assert_eq!(
+            batch
+                .column_by_name("i4")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            123
+        );
+        assert_eq!(
+            batch
+                .column_by_name("oid")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            4242
+        );
+        let f4 = batch
+            .column_by_name("f4")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!((f4.value(0) - 1.5).abs() < f64::EPSILON);
+        assert!(f4.value(1).is_infinite() && f4.value(1).is_sign_positive());
+        let f8 = batch
+            .column_by_name("f8")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!(f8.value(0).is_nan());
+        assert!(f8.value(1).is_infinite() && f8.value(1).is_sign_negative());
+        let num = batch
+            .column_by_name("num")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert!(num.is_null(0));
+        assert!(num.is_null(1));
+        assert!(num.is_null(2));
+
+        assert_eq!(get_str("t", 0), "09:08:07.125");
+        assert_eq!(get_str("tz", 0), "09:08:07+02:00");
+        assert_eq!(get_str("iv", 0), "1 year 2 mons 5 days 02:30:00");
+        assert!(
+            batch
+                .column_by_name("iv")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .is_null(1)
+        );
+        assert_eq!(get_str("inet", 0), "192.168.0.1");
+        assert_eq!(get_str("cidr", 0), "10.1.2.0/24");
+        assert_eq!(get_str("mac", 0), "08:00:2b:01:02:03");
+        assert_eq!(get_str("mac8", 0), "08:00:2b:01:02:03:04:05");
+        assert_eq!(get_str("b", 0), "10110");
+        assert_eq!(get_str("vb", 0), "1100101");
+        assert_eq!(get_str("j", 0), r#"{"a":1}"#);
+        assert_eq!(get_str("bp", 0), "hi  ");
+        assert_eq!(get_str("i8_arr", 0), "[1,null,-9]");
+        assert_eq!(get_str("f8_arr", 0), "[1.5,null,-2.25]");
+        assert_eq!(get_str("b_arr", 0), "[true,null,false]");
+        assert_eq!(
+            get_str("u_arr", 0),
+            r#"["11111111-1111-4111-8111-111111111111",null]"#
+        );
     }
 }

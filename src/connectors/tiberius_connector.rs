@@ -388,9 +388,12 @@ fn convert_row_value(
         | ColumnType::NVarchar
         | ColumnType::Text
         | ColumnType::NText
-        | ColumnType::Xml
         | ColumnType::BigChar => match row.try_get::<&str, _>(index) {
             Ok(Some(v)) => CellValue::Str(v.to_string()),
+            _ => CellValue::Null,
+        },
+        ColumnType::Xml => match row.try_get::<&tiberius::xml::XmlData, _>(index) {
+            Ok(Some(v)) => CellValue::Str(v.as_ref().to_string()),
             _ => CellValue::Null,
         },
         // Binary types: keep raw bytes instead of inflating to base64

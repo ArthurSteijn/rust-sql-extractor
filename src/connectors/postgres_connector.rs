@@ -3,7 +3,7 @@ use crate::connectors::{Connector, SqlDialect};
 use crate::types::{
     CellValue, ColumnSchema, ExtractedBatch, ExtractionMetadata, TableSchema, TypedRow,
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use dotenvy::dotenv;
@@ -611,6 +611,205 @@ pub(crate) fn decode_special_pg_numeric(raw: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// Decode PostgreSQL binary `TIMETZ` (8-byte microseconds since midnight + 4-byte zone offset west of UTC).
+pub(crate) fn decode_pg_timetz(raw: &[u8]) -> Result<String> {
+    if raw.len() != 12 {
+        bail!(
+            "Invalid PostgreSQL TIMETZ binary payload length {}",
+            raw.len()
+        );
+    }
+    let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+    let pg_zone = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+    if !(0..=86_400_000_000).contains(&micros) {
+        bail!("Invalid PostgreSQL TIMETZ microseconds value {}", micros);
+    }
+    let total_secs = micros / 1_000_000;
+    let us = micros % 1_000_000;
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+
+    let iso_secs = -(pg_zone as i64);
+    let sign = if iso_secs < 0 { '-' } else { '+' };
+    let abs_secs = iso_secs.unsigned_abs();
+    let tz_h = abs_secs / 3600;
+    let tz_m = (abs_secs % 3600) / 60;
+    let tz_s = abs_secs % 60;
+
+    let mut out = if us == 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        let sub = format!("{us:06}");
+        format!("{h:02}:{m:02}:{s:02}.{}", sub.trim_end_matches('0'))
+    };
+    if tz_s == 0 {
+        out.push_str(&format!("{sign}{tz_h:02}:{tz_m:02}"));
+    } else {
+        out.push_str(&format!("{sign}{tz_h:02}:{tz_m:02}:{tz_s:02}"));
+    }
+    Ok(out)
+}
+
+/// Decode PostgreSQL binary `INTERVAL` (8-byte microseconds + 4-byte days + 4-byte months).
+/// Returns `Ok(None)` for PostgreSQL 17 `infinity` / `-infinity` sentinels.
+pub(crate) fn decode_pg_interval(raw: &[u8]) -> Result<Option<String>> {
+    if raw.len() != 16 {
+        bail!(
+            "Invalid PostgreSQL INTERVAL binary payload length {}",
+            raw.len()
+        );
+    }
+    let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+    let days = i32::from_be_bytes(raw[8..12].try_into().unwrap());
+    let months = i32::from_be_bytes(raw[12..16].try_into().unwrap());
+
+    if (micros, days, months) == (i64::MAX, i32::MAX, i32::MAX)
+        || (micros, days, months) == (i64::MIN, i32::MIN, i32::MIN)
+    {
+        return Ok(None);
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let years = (months as i64) / 12;
+    let rem_months = (months as i64) % 12;
+    if years != 0 {
+        let unit = if years.abs() == 1 { "year" } else { "years" };
+        parts.push(format!("{years} {unit}"));
+    }
+    if rem_months != 0 {
+        let unit = if rem_months.abs() == 1 { "mon" } else { "mons" };
+        parts.push(format!("{rem_months} {unit}"));
+    }
+    if days != 0 {
+        let unit = if days == 1 || days == -1 {
+            "day"
+        } else {
+            "days"
+        };
+        parts.push(format!("{days} {unit}"));
+    }
+    if micros != 0 || parts.is_empty() {
+        let sign = if micros < 0 { "-" } else { "" };
+        let abs_us = micros.unsigned_abs();
+        let total_secs = abs_us / 1_000_000;
+        let us = abs_us % 1_000_000;
+        let h = total_secs / 3600;
+        let m = (total_secs % 3600) / 60;
+        let s = total_secs % 60;
+        if us == 0 {
+            parts.push(format!("{sign}{h:02}:{m:02}:{s:02}"));
+        } else {
+            let sub = format!("{us:06}");
+            parts.push(format!(
+                "{sign}{h:02}:{m:02}:{s:02}.{}",
+                sub.trim_end_matches('0')
+            ));
+        }
+    }
+    Ok(Some(parts.join(" ")))
+}
+
+/// Decode PostgreSQL binary `INET` / `CIDR`.
+pub(crate) fn decode_pg_inet(raw: &[u8]) -> Result<String> {
+    if raw.len() < 4 {
+        bail!(
+            "Invalid PostgreSQL INET/CIDR binary payload length {}",
+            raw.len()
+        );
+    }
+    let family = raw[0];
+    let bits = raw[1];
+    let is_cidr = raw[2];
+    let addr_len = raw[3] as usize;
+    if raw.len() != 4 + addr_len {
+        bail!(
+            "Invalid PostgreSQL INET/CIDR payload length {} for addr_len {}",
+            raw.len(),
+            addr_len
+        );
+    }
+    let (ip_str, max_bits) = match (family, addr_len) {
+        (2, 4) if bits <= 32 => (
+            std::net::Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]).to_string(),
+            32u8,
+        ),
+        (3, 16) if bits <= 128 => {
+            let octets: [u8; 16] = raw[4..20].try_into().unwrap();
+            (std::net::Ipv6Addr::from(octets).to_string(), 128u8)
+        }
+        _ => bail!(
+            "Invalid PostgreSQL INET/CIDR family={}, addr_len={}, bits={}",
+            family,
+            addr_len,
+            bits
+        ),
+    };
+    if is_cidr != 0 || bits < max_bits {
+        Ok(format!("{ip_str}/{bits}"))
+    } else {
+        Ok(ip_str)
+    }
+}
+
+/// Decode PostgreSQL binary `MACADDR` (6 bytes).
+pub(crate) fn decode_pg_macaddr(raw: &[u8]) -> Result<String> {
+    let b: [u8; 6] = raw.try_into().map_err(|_| {
+        anyhow!(
+            "Invalid PostgreSQL MACADDR binary payload length {}",
+            raw.len()
+        )
+    })?;
+    Ok(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5]
+    ))
+}
+
+/// Decode PostgreSQL binary `MACADDR8` (8 bytes).
+pub(crate) fn decode_pg_macaddr8(raw: &[u8]) -> Result<String> {
+    let b: [u8; 8] = raw.try_into().map_err(|_| {
+        anyhow!(
+            "Invalid PostgreSQL MACADDR8 binary payload length {}",
+            raw.len()
+        )
+    })?;
+    Ok(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]
+    ))
+}
+
+/// Decode PostgreSQL binary `BIT` / `VARBIT` (4-byte bit length followed by MSB-first packed bytes).
+pub(crate) fn decode_pg_bit(raw: &[u8]) -> Result<String> {
+    if raw.len() < 4 {
+        bail!(
+            "Invalid PostgreSQL BIT/VARBIT binary payload length {}",
+            raw.len()
+        );
+    }
+    let nbits = i32::from_be_bytes(raw[0..4].try_into().unwrap());
+    if nbits < 0 {
+        bail!("Negative PostgreSQL BIT/VARBIT length {}", nbits);
+    }
+    let nbits = nbits as usize;
+    let rest = &raw[4..];
+    if nbits.div_ceil(8) != rest.len() {
+        bail!(
+            "Invalid PostgreSQL BIT/VARBIT byte length {} for {} bits",
+            rest.len(),
+            nbits
+        );
+    }
+    let mut out = String::with_capacity(nbits);
+    for i in 0..nbits {
+        let byte = rest[i / 8];
+        let bit = (byte >> (7 - (i % 8))) & 1;
+        out.push(if bit == 1 { '1' } else { '0' });
+    }
+    Ok(out)
+}
+
 fn convert_pg_value(row: &Row, idx: usize, col_type: &Type) -> CellValue {
     match *col_type {
         Type::BOOL => row
@@ -716,6 +915,48 @@ fn convert_pg_value(row: &Row, idx: usize, col_type: &Type) -> CellValue {
             .ok()
             .flatten()
             .map(|dt| CellValue::Str(dt.to_rfc3339()))
+            .unwrap_or(CellValue::Null),
+        Type::TIMETZ => row
+            .try_get::<_, Option<RawPgFallback>>(idx)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_pg_timetz(&raw.0).ok())
+            .map(CellValue::Str)
+            .unwrap_or(CellValue::Null),
+        Type::INTERVAL => row
+            .try_get::<_, Option<RawPgFallback>>(idx)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_pg_interval(&raw.0).ok().flatten())
+            .map(CellValue::Str)
+            .unwrap_or(CellValue::Null),
+        Type::INET | Type::CIDR => row
+            .try_get::<_, Option<RawPgFallback>>(idx)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_pg_inet(&raw.0).ok())
+            .map(CellValue::Str)
+            .unwrap_or(CellValue::Null),
+        Type::MACADDR => row
+            .try_get::<_, Option<RawPgFallback>>(idx)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_pg_macaddr(&raw.0).ok())
+            .map(CellValue::Str)
+            .unwrap_or(CellValue::Null),
+        Type::MACADDR8 => row
+            .try_get::<_, Option<RawPgFallback>>(idx)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_pg_macaddr8(&raw.0).ok())
+            .map(CellValue::Str)
+            .unwrap_or(CellValue::Null),
+        Type::BIT | Type::VARBIT => row
+            .try_get::<_, Option<RawPgFallback>>(idx)
+            .ok()
+            .flatten()
+            .and_then(|raw| decode_pg_bit(&raw.0).ok())
+            .map(CellValue::Str)
             .unwrap_or(CellValue::Null),
         Type::TEXT_ARRAY | Type::VARCHAR_ARRAY => serialize_array::<String>(row, idx),
         Type::INT4_ARRAY => serialize_array::<i32>(row, idx),
@@ -842,5 +1083,129 @@ mod tests {
             .expect("PostgresConnector supports Arrow streaming");
         let first = arrow_stream.next().await.expect("error item");
         assert!(first.is_err());
+    }
+
+    #[test]
+    fn test_decode_pg_timetz() {
+        let mut buf = Vec::new();
+        // 10:15:30.250000+02:00 (pg_zone = -7200)
+        buf.extend_from_slice(
+            &(((10 * 3600 + 15 * 60 + 30) * 1_000_000i64) + 250_000).to_be_bytes(),
+        );
+        buf.extend_from_slice(&(-7200i32).to_be_bytes());
+        assert_eq!(decode_pg_timetz(&buf).unwrap(), "10:15:30.25+02:00");
+
+        // 00:00:00-05:30 (pg_zone = +19800)
+        buf.clear();
+        buf.extend_from_slice(&0i64.to_be_bytes());
+        buf.extend_from_slice(&19800i32.to_be_bytes());
+        assert_eq!(decode_pg_timetz(&buf).unwrap(), "00:00:00-05:30");
+
+        // 24:00:00+00:00
+        buf.clear();
+        buf.extend_from_slice(&86_400_000_000i64.to_be_bytes());
+        buf.extend_from_slice(&0i32.to_be_bytes());
+        assert_eq!(decode_pg_timetz(&buf).unwrap(), "24:00:00+00:00");
+
+        // Non-minute timezone offset: +00:00:30
+        buf.clear();
+        buf.extend_from_slice(&0i64.to_be_bytes());
+        buf.extend_from_slice(&(-30i32).to_be_bytes());
+        assert_eq!(decode_pg_timetz(&buf).unwrap(), "00:00:00+00:00:30");
+
+        assert!(decode_pg_timetz(&[0u8; 8]).is_err());
+        buf.clear();
+        buf.extend_from_slice(&(-1i64).to_be_bytes());
+        buf.extend_from_slice(&0i32.to_be_bytes());
+        assert!(decode_pg_timetz(&buf).is_err());
+    }
+
+    #[test]
+    fn test_decode_pg_interval() {
+        let enc = |us: i64, days: i32, months: i32| {
+            let mut b = Vec::with_capacity(16);
+            b.extend_from_slice(&us.to_be_bytes());
+            b.extend_from_slice(&days.to_be_bytes());
+            b.extend_from_slice(&months.to_be_bytes());
+            b
+        };
+
+        assert_eq!(
+            decode_pg_interval(&enc((4 * 3600 + 5 * 60 + 6) * 1_000_000 + 125_000, 3, 14))
+                .unwrap()
+                .as_deref(),
+            Some("1 year 2 mons 3 days 04:05:06.125")
+        );
+        assert_eq!(
+            decode_pg_interval(&enc(0, 0, 0)).unwrap().as_deref(),
+            Some("00:00:00")
+        );
+        assert_eq!(
+            decode_pg_interval(&enc(-3_600_000_000, -1, -24))
+                .unwrap()
+                .as_deref(),
+            Some("-2 years -1 day -01:00:00")
+        );
+        // PG17 +/-infinity sentinels map to None (NULL)
+        assert_eq!(
+            decode_pg_interval(&enc(i64::MAX, i32::MAX, i32::MAX)).unwrap(),
+            None
+        );
+        assert_eq!(
+            decode_pg_interval(&enc(i64::MIN, i32::MIN, i32::MIN)).unwrap(),
+            None
+        );
+        assert!(decode_pg_interval(&[0u8; 12]).is_err());
+    }
+
+    #[test]
+    fn test_decode_pg_inet_mac_and_bit() {
+        // IPv4 host (no /32)
+        assert_eq!(
+            decode_pg_inet(&[2, 32, 0, 4, 192, 168, 1, 10]).unwrap(),
+            "192.168.1.10"
+        );
+        // IPv4 CIDR /8
+        assert_eq!(
+            decode_pg_inet(&[2, 8, 1, 4, 10, 0, 0, 0]).unwrap(),
+            "10.0.0.0/8"
+        );
+        // IPv4 CIDR /32 keeps mask because is_cidr=1
+        assert_eq!(
+            decode_pg_inet(&[2, 32, 1, 4, 10, 0, 0, 1]).unwrap(),
+            "10.0.0.1/32"
+        );
+        // IPv6 /64
+        let mut v6 = vec![3, 64, 0, 16];
+        v6.extend_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(decode_pg_inet(&v6).unwrap(), "2001:db8::1/64");
+        assert!(decode_pg_inet(&[2, 33, 0, 4, 10, 0, 0, 1]).is_err());
+        assert!(decode_pg_inet(&[9, 32, 0, 4, 10, 0, 0, 1]).is_err());
+
+        assert_eq!(
+            decode_pg_macaddr(&[0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]).unwrap(),
+            "08:00:2b:01:02:03"
+        );
+        assert!(decode_pg_macaddr(&[0x08, 0x00]).is_err());
+
+        assert_eq!(
+            decode_pg_macaddr8(&[0x08, 0x00, 0x2b, 0x01, 0x02, 0x03, 0x04, 0x05]).unwrap(),
+            "08:00:2b:01:02:03:04:05"
+        );
+        assert!(decode_pg_macaddr8(&[0u8; 6]).is_err());
+
+        // 0 bits
+        assert_eq!(decode_pg_bit(&0i32.to_be_bytes()).unwrap(), "");
+        // 5 bits: 10110 -> 0b1011_0000
+        let mut b5 = 5i32.to_be_bytes().to_vec();
+        b5.push(0b1011_0000);
+        assert_eq!(decode_pg_bit(&b5).unwrap(), "10110");
+        // 10 bits: 10101010 11 -> [0xAA, 0xC0]
+        let mut b10 = 10i32.to_be_bytes().to_vec();
+        b10.extend_from_slice(&[0xAA, 0xC0]);
+        assert_eq!(decode_pg_bit(&b10).unwrap(), "1010101011");
+        assert!(decode_pg_bit(&[0u8; 2]).is_err());
+        assert!(decode_pg_bit(&(-1i32).to_be_bytes()).is_err());
+        assert!(decode_pg_bit(&9i32.to_be_bytes()).is_err());
     }
 }

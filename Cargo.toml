@@ -1,6 +1,6 @@
 [package]
 name = "rust_sql_extractor"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.100.1"
 description = "High-performance Rust library, CLI, and Web UI for extracting SQL Server, PostgreSQL, MySQL/MariaDB, SQLite, and Oracle data to Delta Lake, Parquet, CSV, and JSON."

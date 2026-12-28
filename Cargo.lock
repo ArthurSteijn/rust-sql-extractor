@@ -4800,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "rust_sql_extractor"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "adbc_core",
  "adbc_driver_manager",

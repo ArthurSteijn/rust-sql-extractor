@@ -140,7 +140,7 @@ See [Logging, Run Summaries & Azure Telemetry](LOGGING.md) for Application Insig
 
 ## Level 2 — Airflow & Container Usage
 
-The pre-built headless image (`ghcr.io/arthursteijn/sql-extractor:0.6.0`) compiles `--no-default-features --features mssql,postgres,mysql,sqlite,oracle,delta,azure-logs,azure-storage-logs` by default with no Node.js or UI overhead and runs as non-root `uid 10001`. To build a slimmer single-DB image or include ADBC, override `CARGO_FEATURES` at build time (e.g. `--build-arg CARGO_FEATURES="oracle,delta"`).
+The pre-built headless image (`ghcr.io/arthursteijn/sql-extractor:0.6.1`) compiles `--no-default-features --features mssql,postgres,mysql,sqlite,oracle,delta,azure-logs,azure-storage-logs` by default with no Node.js or UI overhead and runs as non-root `uid 10001`. To build a slimmer single-DB image or include ADBC, override `CARGO_FEATURES` at build time (e.g. `--build-arg CARGO_FEATURES="oracle,delta"`).
 
 ### 2A. Local One-Shot Docker Container
 
@@ -151,7 +151,7 @@ docker run --rm \
   -e MSSQL_CONN="$MSSQL_CONN" \
   -v "$(pwd)/catalog:/var/lib/sql-extractor/catalog" \
   -v "$(pwd)/output:/var/lib/sql-extractor/output" \
-  ghcr.io/arthursteijn/sql-extractor:0.6.0 \
+  ghcr.io/arthursteijn/sql-extractor:0.6.1 \
   extract --format delta --batch-size 50000 --concurrency 4
 ```
 

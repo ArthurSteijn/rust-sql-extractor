@@ -720,7 +720,7 @@ async fn test_postgres_binary_copy_arrow_and_ctid_partitioned_delta_e2e() -> Res
 #[cfg(feature = "delta")]
 #[tokio::test]
 async fn test_postgres_infinite_dates_do_not_abort_arrow_extraction() -> Result<()> {
-    use deltalake::arrow::array::{Array, StringArray};
+    use deltalake::arrow::array::{Array, Int64Array, StringArray};
 
     let Some(conn_str) = postgres_conn_or_skip() else {
         return Ok(());
@@ -750,6 +750,20 @@ async fn test_postgres_infinite_dates_do_not_abort_arrow_extraction() -> Result<
         .expect("PostgresConnector supports native Arrow stream");
     let batch = stream.next().await.transpose()?.expect("prices batch");
     assert_eq!(batch.num_rows(), 3);
+
+    let ids = batch
+        .column_by_name("id")
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .expect("int64 id column");
+    let row_for = |target: i64| {
+        (0..batch.num_rows())
+            .find(|&i| ids.value(i) == target)
+            .unwrap_or_else(|| panic!("missing row with id={target}"))
+    };
+    let r1 = row_for(1);
+    let r2 = row_for(2);
+    let r3 = row_for(3);
+
     for (name, first) in [
         ("d", "2026-01-01"),
         ("ts", "2026-01-01T10:00:00"),
@@ -759,10 +773,413 @@ async fn test_postgres_infinite_dates_do_not_abort_arrow_extraction() -> Result<
             .column_by_name(name)
             .and_then(|c| c.as_any().downcast_ref::<StringArray>())
             .expect("string column");
-        assert_eq!(col.value(0), first);
-        assert!(col.is_null(1), "{name}: infinity should be NULL");
-        assert!(col.is_null(2), "{name}: -infinity should be NULL");
+        assert_eq!(col.value(r1), first);
+        assert!(col.is_null(r2), "{name}: infinity should be NULL");
+        assert!(col.is_null(r3), "{name}: -infinity should be NULL");
     }
+
+    Ok(())
+}
+
+#[cfg(feature = "delta")]
+#[tokio::test]
+async fn test_postgres_all_datatypes_arrow_row_parity_and_delta_e2e() -> Result<()> {
+    use deltalake::arrow::array::{
+        Array, BinaryArray, BooleanArray, Decimal128Array, Float64Array, Int64Array, StringArray,
+    };
+    use deltalake::datafusion::prelude::SessionContext;
+    use rust_sql_extractor::data_extractor::{DataExtractor, ExtractionOptions};
+    use rust_sql_extractor::writers::delta_writer::path_to_url;
+
+    let Some(conn_str) = postgres_conn_or_skip() else {
+        return Ok(());
+    };
+    let _guard = PG_TEST_LOCK.lock().await;
+
+    let connector = PostgresConnector::new(conn_str);
+    reset_and_seed_sales_schema(&connector).await?;
+
+    exec_sql(
+        &connector,
+        r#"
+        CREATE TABLE sales.all_types_matrix (
+            id INT PRIMARY KEY,
+            c_int2 SMALLINT,
+            c_int4 INT,
+            c_int8 BIGINT,
+            c_oid OID,
+            c_bool BOOLEAN,
+            c_float4 REAL,
+            c_float8 DOUBLE PRECISION,
+            c_num NUMERIC(18, 4),
+            c_bytea BYTEA,
+            c_char CHAR(4),
+            c_pgchar "char",
+            c_varchar VARCHAR(40),
+            c_text TEXT,
+            c_name NAME,
+            c_uuid UUID,
+            c_json JSON,
+            c_jsonb JSONB,
+            c_date DATE,
+            c_time TIME(6),
+            c_timetz TIMETZ(6),
+            c_ts TIMESTAMP(6),
+            c_tstz TIMESTAMPTZ(6),
+            c_interval INTERVAL,
+            c_inet INET,
+            c_cidr CIDR,
+            c_mac MACADDR,
+            c_mac8 MACADDR8,
+            c_bit BIT(5),
+            c_varbit VARBIT(12),
+            c_enum sales.order_status,
+            c_text_arr TEXT[],
+            c_varchar_arr VARCHAR(20)[],
+            c_int4_arr INT[],
+            c_int8_arr BIGINT[],
+            c_float8_arr DOUBLE PRECISION[],
+            c_bool_arr BOOLEAN[],
+            c_uuid_arr UUID[]
+        )
+        "#,
+    )
+    .await?;
+
+    exec_sql(
+        &connector,
+        r#"
+        INSERT INTO sales.all_types_matrix VALUES
+        (
+            1,
+            -42,
+            123456,
+            9000000000000,
+            4242,
+            TRUE,
+            1.5,
+            3.25,
+            12345.6789,
+            E'\\xDEADBEEF',
+            'ab',
+            'Z',
+            'Café',
+            'Hello 🚀 日本語',
+            'pg_name',
+            '11111111-1111-4111-8111-111111111111',
+            '{"k":"v","n":1}',
+            '{"tier":"gold"}',
+            DATE '2026-03-04',
+            TIME '09:08:07.125',
+            TIMETZ '09:08:07.125+02:00',
+            TIMESTAMP '2026-03-04 09:08:07.5',
+            TIMESTAMPTZ '2026-03-04 09:08:07.5+00:00',
+            INTERVAL '1 year 2 mons 3 days 04:05:06.125',
+            INET '192.168.1.10',
+            CIDR '10.0.0.0/8',
+            MACADDR '08:00:2b:01:02:03',
+            MACADDR8 '08:00:2b:01:02:03:04:05',
+            B'10110',
+            B'1100101',
+            'shipped',
+            ARRAY['a', NULL, 'b'],
+            ARRAY['x', NULL, 'y'],
+            ARRAY[1, NULL, 3],
+            ARRAY[100, NULL, -200],
+            ARRAY[1.5, NULL, -2.25],
+            ARRAY[TRUE, NULL, FALSE],
+            ARRAY['11111111-1111-4111-8111-111111111111'::uuid, NULL]
+        ),
+        (
+            2,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+        ),
+        (
+            3,
+            NULL, NULL, NULL, NULL, FALSE, 'Infinity'::real, 'NaN'::float8, 'NaN'::numeric, NULL,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'infinity'::date, NULL,
+            NULL, '-infinity'::timestamp, 'infinity'::timestamptz, NULL, INET '2001:db8::1/64', CIDR '10.0.0.0/8',
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+        )
+        "#,
+    )
+    .await?;
+
+    let verify_arrow_batch = |batch: &deltalake::arrow::record_batch::RecordBatch| {
+        assert_eq!(batch.num_rows(), 3);
+        let ids = batch
+            .column_by_name("id")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let row_for = |target: i64| {
+            (0..batch.num_rows())
+                .find(|&i| ids.value(i) == target)
+                .unwrap()
+        };
+        let r1 = row_for(1);
+        let r2 = row_for(2);
+        let r3 = row_for(3);
+
+        let i64_col = |n: &str| {
+            batch
+                .column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+        };
+        let f64_col = |n: &str| {
+            batch
+                .column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+        };
+        let str_col = |n: &str| {
+            batch
+                .column_by_name(n)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        };
+
+        assert_eq!(i64_col("c_int2").value(r1), -42);
+        assert_eq!(i64_col("c_int4").value(r1), 123_456);
+        assert_eq!(i64_col("c_int8").value(r1), 9_000_000_000_000);
+        assert_eq!(i64_col("c_oid").value(r1), 4242);
+        assert!(
+            batch
+                .column_by_name("c_bool")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .unwrap()
+                .value(r1)
+        );
+        assert!((f64_col("c_float4").value(r1) - 1.5).abs() < f64::EPSILON);
+        assert!((f64_col("c_float8").value(r1) - 3.25).abs() < f64::EPSILON);
+        assert_eq!(
+            batch
+                .column_by_name("c_num")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap()
+                .value(r1),
+            123_456_789_000_000i128
+        );
+        assert_eq!(
+            batch
+                .column_by_name("c_bytea")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap()
+                .value(r1),
+            &[0xDE, 0xAD, 0xBE, 0xEF]
+        );
+        assert_eq!(str_col("c_char").value(r1), "ab  ");
+        assert_eq!(str_col("c_pgchar").value(r1), "Z");
+        assert_eq!(str_col("c_varchar").value(r1), "Café");
+        assert_eq!(str_col("c_text").value(r1), "Hello 🚀 日本語");
+        assert_eq!(str_col("c_name").value(r1), "pg_name");
+        assert_eq!(
+            str_col("c_uuid").value(r1),
+            "11111111-1111-4111-8111-111111111111"
+        );
+        assert!(str_col("c_json").value(r1).contains("\"k\":\"v\""));
+        assert!(str_col("c_jsonb").value(r1).contains("gold"));
+        assert_eq!(str_col("c_date").value(r1), "2026-03-04");
+        assert_eq!(str_col("c_time").value(r1), "09:08:07.125");
+        assert_eq!(str_col("c_timetz").value(r1), "09:08:07.125+02:00");
+        assert_eq!(str_col("c_ts").value(r1), "2026-03-04T09:08:07.500");
+        assert_eq!(str_col("c_tstz").value(r1), "2026-03-04T09:08:07.500+00:00");
+        assert_eq!(
+            str_col("c_interval").value(r1),
+            "1 year 2 mons 3 days 04:05:06.125"
+        );
+        assert_eq!(str_col("c_inet").value(r1), "192.168.1.10");
+        assert_eq!(str_col("c_cidr").value(r1), "10.0.0.0/8");
+        assert_eq!(str_col("c_mac").value(r1), "08:00:2b:01:02:03");
+        assert_eq!(str_col("c_mac8").value(r1), "08:00:2b:01:02:03:04:05");
+        assert_eq!(str_col("c_bit").value(r1), "10110");
+        assert_eq!(str_col("c_varbit").value(r1), "1100101");
+        assert_eq!(str_col("c_enum").value(r1), "shipped");
+        assert_eq!(str_col("c_text_arr").value(r1), r#"["a",null,"b"]"#);
+        assert_eq!(str_col("c_varchar_arr").value(r1), r#"["x",null,"y"]"#);
+        assert_eq!(str_col("c_int4_arr").value(r1), "[1,null,3]");
+        assert_eq!(str_col("c_int8_arr").value(r1), "[100,null,-200]");
+        assert_eq!(str_col("c_float8_arr").value(r1), "[1.5,null,-2.25]");
+        assert_eq!(str_col("c_bool_arr").value(r1), "[true,null,false]");
+        assert_eq!(
+            str_col("c_uuid_arr").value(r1),
+            r#"["11111111-1111-4111-8111-111111111111",null]"#
+        );
+
+        // Row 2: every nullable column is NULL.
+        for col_idx in 1..batch.num_columns() {
+            assert!(
+                batch.column(col_idx).is_null(r2),
+                "column {} should be NULL on row 2",
+                batch.schema().field(col_idx).name()
+            );
+        }
+
+        // Row 3: special edge values.
+        assert!(f64_col("c_float4").value(r3).is_infinite());
+        assert!(f64_col("c_float8").value(r3).is_nan());
+        assert!(batch.column_by_name("c_num").unwrap().is_null(r3));
+        assert!(str_col("c_date").is_null(r3));
+        assert!(str_col("c_ts").is_null(r3));
+        assert!(str_col("c_tstz").is_null(r3));
+        assert_eq!(str_col("c_inet").value(r3), "2001:db8::1/64");
+        assert_eq!(str_col("c_cidr").value(r3), "10.0.0.0/8");
+    };
+
+    // 1. Binary COPY Arrow fast path
+    let mut copy_stream = connector
+        .extract_table_record_batches("sales.all_types_matrix", 10)
+        .expect("PostgresConnector supports native Arrow stream");
+    let copy_batch = copy_stream.next().await.transpose()?.expect("copy batch");
+    verify_arrow_batch(&copy_batch);
+
+    // 2. query_raw -> PgRowBatchBuilder::append_row fallback path
+    let mut raw_stream = connector
+        .query_record_batches(
+            "sales.all_types_matrix",
+            "/* force_query_raw */ SELECT * FROM sales.all_types_matrix ORDER BY id",
+            10,
+        )
+        .expect("PostgresConnector supports Arrow stream");
+    let raw_batch = raw_stream.next().await.transpose()?.expect("raw batch");
+    verify_arrow_batch(&raw_batch);
+
+    // 3. Row path (extract_table_batches) parity
+    let mut row_stream = connector.extract_table_batches("sales.all_types_matrix", 10);
+    let row_batch = row_stream.next().await.transpose()?.expect("row batch");
+    assert_eq!(row_batch.rows.len(), 3);
+    let row1 = row_batch
+        .rows
+        .iter()
+        .find(|r| r.get("id") == Some(&CellValue::Int64(1)))
+        .unwrap();
+    let row2 = row_batch
+        .rows
+        .iter()
+        .find(|r| r.get("id") == Some(&CellValue::Int64(2)))
+        .unwrap();
+    let row3 = row_batch
+        .rows
+        .iter()
+        .find(|r| r.get("id") == Some(&CellValue::Int64(3)))
+        .unwrap();
+
+    assert_eq!(row1.get("c_int2"), Some(&CellValue::Int64(-42)));
+    assert_eq!(row1.get("c_oid"), Some(&CellValue::Int64(4242)));
+    assert_eq!(
+        row1.get("c_timetz"),
+        Some(&CellValue::Str("09:08:07.125+02:00".into()))
+    );
+    assert_eq!(
+        row1.get("c_interval"),
+        Some(&CellValue::Str("1 year 2 mons 3 days 04:05:06.125".into()))
+    );
+    assert_eq!(
+        row1.get("c_inet"),
+        Some(&CellValue::Str("192.168.1.10".into()))
+    );
+    assert_eq!(
+        row1.get("c_cidr"),
+        Some(&CellValue::Str("10.0.0.0/8".into()))
+    );
+    assert_eq!(
+        row1.get("c_mac"),
+        Some(&CellValue::Str("08:00:2b:01:02:03".into()))
+    );
+    assert_eq!(
+        row1.get("c_mac8"),
+        Some(&CellValue::Str("08:00:2b:01:02:03:04:05".into()))
+    );
+    assert_eq!(row1.get("c_bit"), Some(&CellValue::Str("10110".into())));
+    assert_eq!(
+        row1.get("c_varbit"),
+        Some(&CellValue::Str("1100101".into()))
+    );
+    assert_eq!(row1.get("c_enum"), Some(&CellValue::Str("shipped".into())));
+    assert_eq!(
+        row1.get("c_text_arr"),
+        Some(&CellValue::Str(r#"["a",null,"b"]"#.into()))
+    );
+    assert_eq!(
+        row1.get("c_int8_arr"),
+        Some(&CellValue::Str("[100,null,-200]".into()))
+    );
+    assert_eq!(
+        row1.get("c_bool_arr"),
+        Some(&CellValue::Str("[true,null,false]".into()))
+    );
+
+    for col in row2.columns() {
+        if col != "id" {
+            assert_eq!(row2.get(col), Some(&CellValue::Null), "row 2 col {col}");
+        }
+    }
+    assert_eq!(row3.get("c_num"), Some(&CellValue::Str("NaN".into())));
+    assert_eq!(row3.get("c_date"), Some(&CellValue::Null));
+    assert_eq!(row3.get("c_ts"), Some(&CellValue::Null));
+    assert_eq!(row3.get("c_tstz"), Some(&CellValue::Null));
+    assert_eq!(
+        row3.get("c_inet"),
+        Some(&CellValue::Str("2001:db8::1/64".into()))
+    );
+
+    // 4. End-to-end Delta Lake write
+    let root = common::create_test_output_dir("pg_all_types_delta").await?;
+    let _ = fs::remove_dir_all(&root).await;
+    fs::create_dir_all(&root).await?;
+    let out_dir = root.join("output");
+    let cat_dir = root.join("catalog");
+    let mut cat = Catalog::new(&cat_dir);
+    cat.refresh(&connector).await?;
+    let entry = cat.find("sales", "all_types_matrix").unwrap().clone();
+    let extractor = DataExtractor::new(&connector, out_dir.to_string_lossy());
+    let res = extractor
+        .extract_from_catalog(
+            &entry,
+            &ExtractionOptions {
+                batch_size: 10,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(res.rows_extracted, 3);
+
+    let url = path_to_url(
+        &out_dir
+            .join("sales")
+            .join("all_types_matrix")
+            .to_string_lossy(),
+    )?;
+    let table = deltalake::open_table(url).await?;
+    let ctx = SessionContext::new();
+    table.update_datafusion_session(&ctx.state())?;
+    ctx.register_table("t", table.table_provider().await?)?;
+    let batches = ctx.sql("SELECT COUNT(*) FROM t").await?.collect().await?;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    let _ = fs::remove_dir_all(&root).await;
+    assert_eq!(count, 3);
 
     Ok(())
 }

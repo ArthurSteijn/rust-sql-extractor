@@ -570,3 +570,165 @@ async fn test_sqlite_hash_diff_merge_incremental_e2e() -> Result<()> {
     let _ = fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+#[cfg(feature = "delta")]
+#[tokio::test]
+async fn test_sqlite_all_storage_classes_edge_cases_and_mixed_affinity_delta_e2e() -> Result<()> {
+    use deltalake::arrow::array::Int64Array;
+    use deltalake::arrow::datatypes::DataType;
+    use deltalake::datafusion::prelude::SessionContext;
+    use rust_sql_extractor::data_extractor::{DataExtractor, ExtractionOptions};
+    use rust_sql_extractor::writers::delta_writer::path_to_url;
+
+    let dir = common::create_test_output_dir("sqlite_e2e_all_types").await?;
+    let _ = fs::remove_dir_all(&dir).await;
+    fs::create_dir_all(&dir).await?;
+    let db_path = dir.join("all_types.sqlite");
+    let conn_str = format!("sqlite://{}", db_path.to_string_lossy().replace('\\', "/"));
+    let connector = SqliteConnector::new(conn_str);
+
+    exec_sql(
+        &connector,
+        r#"
+        CREATE TABLE all_types_matrix (
+            id INTEGER PRIMARY KEY,
+            c_int INTEGER,
+            c_real REAL,
+            c_text TEXT,
+            c_blob BLOB,
+            c_mixed ANY
+        )
+        "#,
+    )
+    .await?;
+
+    exec_sql(
+        &connector,
+        &format!(
+            r#"
+            INSERT INTO all_types_matrix (id, c_int, c_real, c_text, c_blob, c_mixed) VALUES
+            (1, {}, -12345.625, 'Café 🚀 日本語', X'000102FF', 42),
+            (2, {}, 9e999, '', X'', 2.5),
+            (3, 0, -9e999, 'plain', X'CAFE', 'hello'),
+            (4, NULL, NULL, NULL, NULL, X'ABCD'),
+            (5, 1, 0.0, 'last', X'01', NULL)
+            "#,
+            i64::MAX,
+            i64::MIN
+        ),
+    )
+    .await?;
+
+    let mut stream = connector.query_batches(
+        "main.all_types_matrix",
+        "SELECT * FROM all_types_matrix ORDER BY id",
+        10,
+    );
+    let batch = stream.next().await.transpose()?.expect("all_types batch");
+    assert_eq!(batch.rows.len(), 5);
+
+    assert_eq!(
+        batch.rows[0].get("c_int"),
+        Some(&CellValue::Int64(i64::MAX))
+    );
+    assert_eq!(
+        batch.rows[0].get("c_real"),
+        Some(&CellValue::Float64(-12345.625))
+    );
+    assert_eq!(
+        batch.rows[0].get("c_text"),
+        Some(&CellValue::Str("Café 🚀 日本語".into()))
+    );
+    assert_eq!(
+        batch.rows[0].get("c_blob"),
+        Some(&CellValue::Bytes(vec![0x00, 0x01, 0x02, 0xFF]))
+    );
+    assert_eq!(batch.rows[0].get("c_mixed"), Some(&CellValue::Int64(42)));
+
+    assert_eq!(
+        batch.rows[1].get("c_int"),
+        Some(&CellValue::Int64(i64::MIN))
+    );
+    assert!(matches!(
+        batch.rows[1].get("c_real"),
+        Some(CellValue::Float64(f)) if f.is_infinite() && f.is_sign_positive()
+    ));
+    assert_eq!(
+        batch.rows[1].get("c_text"),
+        Some(&CellValue::Str("".into()))
+    );
+    assert_eq!(batch.rows[1].get("c_blob"), Some(&CellValue::Bytes(vec![])));
+    assert_eq!(batch.rows[1].get("c_mixed"), Some(&CellValue::Float64(2.5)));
+
+    assert_eq!(batch.rows[2].get("c_int"), Some(&CellValue::Int64(0)));
+    assert!(matches!(
+        batch.rows[2].get("c_real"),
+        Some(CellValue::Float64(f)) if f.is_infinite() && f.is_sign_negative()
+    ));
+    assert_eq!(
+        batch.rows[2].get("c_mixed"),
+        Some(&CellValue::Str("hello".into()))
+    );
+
+    for col in ["c_int", "c_real", "c_text", "c_blob"] {
+        assert_eq!(batch.rows[3].get(col), Some(&CellValue::Null));
+    }
+    assert_eq!(
+        batch.rows[3].get("c_mixed"),
+        Some(&CellValue::Bytes(vec![0xAB, 0xCD]))
+    );
+    assert_eq!(batch.rows[4].get("c_mixed"), Some(&CellValue::Null));
+
+    // Write to Delta Lake and confirm mixed-affinity column widens cleanly to Utf8.
+    let out_dir = dir.join("output");
+    let cat_dir = dir.join("catalog");
+    fs::create_dir_all(&out_dir).await?;
+    fs::create_dir_all(&cat_dir).await?;
+    let mut cat = Catalog::new(&cat_dir);
+    cat.refresh(&connector).await?;
+    let entry = cat.find("main", "all_types_matrix").unwrap().clone();
+
+    let extractor = DataExtractor::new(&connector, out_dir.to_string_lossy());
+    let res = extractor
+        .extract_from_catalog(
+            &entry,
+            &ExtractionOptions {
+                batch_size: 10,
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(res.rows_extracted, 5);
+
+    let url = path_to_url(
+        &out_dir
+            .join("main")
+            .join("all_types_matrix")
+            .to_string_lossy(),
+    )?;
+    let table = deltalake::open_table(url).await?;
+    let ctx = SessionContext::new();
+    table.update_datafusion_session(&ctx.state())?;
+    ctx.register_table("t", table.table_provider().await?)?;
+    let batches = ctx.sql("SELECT COUNT(*) FROM t").await?.collect().await?;
+    let count = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .value(0);
+    assert_eq!(count, 5);
+
+    let mixed_batches = ctx
+        .sql("SELECT c_mixed FROM t ORDER BY id")
+        .await?
+        .collect()
+        .await?;
+    assert!(matches!(
+        mixed_batches[0].schema().field(0).data_type(),
+        DataType::Utf8 | DataType::Utf8View
+    ));
+
+    let _ = fs::remove_dir_all(&dir).await;
+    Ok(())
+}
