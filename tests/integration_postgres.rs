@@ -716,3 +716,53 @@ async fn test_postgres_binary_copy_arrow_and_ctid_partitioned_delta_e2e() -> Res
 
     Ok(())
 }
+
+#[cfg(feature = "delta")]
+#[tokio::test]
+async fn test_postgres_infinite_dates_do_not_abort_arrow_extraction() -> Result<()> {
+    use deltalake::arrow::array::{Array, StringArray};
+
+    let Some(conn_str) = postgres_conn_or_skip() else {
+        return Ok(());
+    };
+    let _guard = PG_TEST_LOCK.lock().await;
+
+    let connector = PostgresConnector::new(conn_str);
+    reset_and_seed_sales_schema(&connector).await?;
+    exec_sql(
+        &connector,
+        "CREATE TABLE sales.prices (id INT PRIMARY KEY, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ)",
+    )
+    .await?;
+    exec_sql(
+        &connector,
+        r#"
+        INSERT INTO sales.prices VALUES
+        (1, '2026-01-01', '2026-01-01 10:00:00', '2026-01-01 10:00:00+00'),
+        (2, 'infinity', 'infinity', 'infinity'),
+        (3, '-infinity', '-infinity', '-infinity')
+        "#,
+    )
+    .await?;
+
+    let mut stream = connector
+        .extract_table_record_batches("sales.prices", 10)
+        .expect("PostgresConnector supports native Arrow stream");
+    let batch = stream.next().await.transpose()?.expect("prices batch");
+    assert_eq!(batch.num_rows(), 3);
+    for (name, first) in [
+        ("d", "2026-01-01"),
+        ("ts", "2026-01-01T10:00:00"),
+        ("tz", "2026-01-01T10:00:00+00:00"),
+    ] {
+        let col = batch
+            .column_by_name(name)
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .expect("string column");
+        assert_eq!(col.value(0), first);
+        assert!(col.is_null(1), "{name}: infinity should be NULL");
+        assert!(col.is_null(2), "{name}: -infinity should be NULL");
+    }
+
+    Ok(())
+}
